@@ -8,6 +8,7 @@ import type {
   MarketEvent,
   MarketOverviewPayload,
   MethodPayload,
+  PortfolioBuildResult,
   QuarantineRecord,
   ReturnBasis,
   ScoreResult,
@@ -140,4 +141,10 @@ export const api = {
     }),
   getMethod: () => requestJson<MethodPayload>('/api/method'),
   getQuarantine: () => requestJson<QuarantineRecord[]>('/api/quality/quarantine'),
+  buildPortfolio: (budget_toman: number) =>
+    requestJson<PortfolioBuildResult>('/api/portfolio/build', {
+      method: 'POST',
+      headers: MUTATION_HEADERS,
+      body: JSON.stringify({ budget_toman }),
+    }),
 };

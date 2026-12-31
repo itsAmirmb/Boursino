@@ -411,3 +411,94 @@ export interface MethodPayload {
   quarantine_count: number;
   latest_run: ScoreRunSummary | null;
 }
+
+export interface PortfolioStockItem {
+  ins_code: string;
+  symbol: string;
+  name: string;
+  industry: string;
+  market: MarketCode;
+  score: number;
+  overall_rank: number | null;
+  sector_rank: number;
+  sector_eligible_count: number;
+  risk_score: number;
+  risk_level: RiskLevel;
+  confidence_score: number;
+  confidence_level: ConfidenceLevel;
+  median_value_20_toman: number;
+  current_price_rial: number;
+  current_price_toman: number;
+  share_quantity: number;
+  principal_cost_toman: number;
+  estimated_fee_toman: number;
+  estimated_cost_toman: number;
+  target_allocation_toman: number;
+  portfolio_weight_pct: number;
+  sector_weight_pct: number;
+  flags: AnalysisFlag[];
+  explanation: {
+    why_selected_fa: string;
+    sector_rank_fa: string;
+    diversification_fa: string;
+    main_risks_fa: string;
+  };
+}
+
+export interface PortfolioSectorSummary {
+  industry: string;
+  allocated_toman: number;
+  target_allocated_toman: number;
+  weight_pct: number;
+  stock_count: number;
+  eligible_count: number;
+  avg_score: number;
+  avg_risk_score: number;
+  avg_corr_to_others: number | null;
+  corr_sample_n: number;
+  capped: boolean;
+  rationale_fa: string;
+}
+
+export interface PortfolioExcludedItem {
+  name: string;
+  symbol?: string;
+  industry?: string;
+  reason_fa: string;
+}
+
+export interface PortfolioBuildResult {
+  budget_toman: number;
+  budget_rial: number;
+  total_allocated_toman: number;
+  total_principal_toman: number;
+  total_estimated_fee_toman: number;
+  remaining_cash_toman: number;
+  cash_weight_pct: number;
+  allocated_weight_pct: number;
+  buy_fee_rate_pct: number;
+  min_order_toman: number;
+  selected_stock_count: number;
+  represented_sector_count: number;
+  total_available_sector_count: number;
+  weighted_avg_score: number | null;
+  weighted_avg_risk: number | null;
+  weighted_avg_confidence: number | null;
+  sector_hhi: number;
+  stock_hhi: number;
+  effective_sectors: number;
+  effective_stocks: number;
+  diversification_rating_fa: string;
+  market_regime_fa: string;
+  sufficient_for_diversification: boolean;
+  limitations_fa: string[];
+  data_timestamp: string;
+  session_date: string;
+  method_version: string;
+  config_hash: string;
+  positions: PortfolioStockItem[];
+  sectors: PortfolioSectorSummary[];
+  excluded_sectors: PortfolioExcludedItem[];
+  excluded_stocks: PortfolioExcludedItem[];
+}
+

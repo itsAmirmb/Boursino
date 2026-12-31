@@ -5,6 +5,7 @@ import { OverviewPage } from './pages/OverviewPage.tsx';
 import { StocksPage } from './pages/StocksPage.tsx';
 import { StockDetailPage } from './pages/StockDetailPage.tsx';
 import { EconomyPage } from './pages/EconomyPage.tsx';
+import { PortfolioPage } from './pages/PortfolioPage.tsx';
 import { ComparePage } from './pages/ComparePage.tsx';
 import { MethodPage } from './pages/MethodPage.tsx';
 import { Moon, RefreshCw, Sun } from 'lucide-react';
@@ -12,9 +13,10 @@ import { Moon, RefreshCw, Sun } from 'lucide-react';
 const NAV_ITEMS = [
   { path: '/', label: 'نمای بازار' },
   { path: '/stocks', label: 'سهم‌ها' },
+  { path: '/portfolio', label: 'سبدساز' },
   { path: '/economy', label: 'اقتصاد' },
   { path: '/compare', label: 'مقایسه' },
-  { path: '/method', label: 'روش محاسبه' },
+  { path: '/method', label: 'روش' },
 ];
 
 export default function App() {
@@ -215,6 +217,7 @@ export default function App() {
           />
         )}
         {pathname === '/economy' && <EconomyPage />}
+        {pathname === '/portfolio' && <PortfolioPage onNavigate={navigate} />}
         {pathname === '/compare' && (
           <ComparePage
             compareCodes={compareCodes}
@@ -227,6 +230,7 @@ export default function App() {
           pathname !== '/stocks' &&
           !stockMatch &&
           pathname !== '/economy' &&
+          pathname !== '/portfolio' &&
           pathname !== '/compare' &&
           pathname !== '/method' && (
             <OverviewPage onNavigate={navigate} onSync={handleSync} syncNotice={syncNotice} />

@@ -31,6 +31,7 @@ import {
 import { APP_CONFIG, getConfigHash, SCORING_CONFIG } from './server/config.ts';
 import { runSpecSelfTests } from './server/scoring.ts';
 import { filterAndQuarantineBars } from './server/quality.ts';
+import { buildBalancedPortfolio } from './server/portfolio.ts';
 import { store } from './server/store.ts';
 import { fetchLiveDailyHistory, fetchLiveMarketOverview, TsetmcFetchError } from './server/tsetmc.ts';
 
@@ -1034,6 +1035,51 @@ async function startServer() {
   // Quarantine inspection endpoint
   app.get('/api/quality/quarantine', (_req, res) => {
     res.json(envelope(store.quarantine));
+  });
+
+  // Intelligent Balanced Portfolio Builder (reuses existing scoring & correlation engines)
+  app.post('/api/portfolio/build', requireBoursinoHeader, (req, res) => {
+    const bodySchema = z.object({
+      budget_toman: z
+        .number({ message: 'مبلغ سرمایه‌گذاری باید عدد باشد.' })
+        .finite('مبلغ سرمایه‌گذاری نامعتبر است.')
+        .positive('مبلغ سرمایه‌گذاری باید بزرگ‌تر از صفر باشد.')
+        .max(100_000_000_000_000, 'مبلغ واردشده خارج از محدوده مجاز است.'),
+    });
+    const parsed = bodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(
+        res,
+        422,
+        'INVALID_BUDGET',
+        parsed.error.issues[0]?.message || 'مبلغ سرمایه‌گذاری نامعتبر است.',
+      );
+      return;
+    }
+
+    const ordinary = store.instruments.filter((i) => !i.is_reference);
+    let advancers = 0;
+    let decliners = 0;
+    for (const ins of ordinary) {
+      const snap = store.snapshotsByIns.get(ins.ins_code);
+      if (!snap || snap.is_halted || snap.trades === 0 || snap.yesterday <= 0) continue;
+      if (snap.close > snap.yesterday) advancers++;
+      else if (snap.close < snap.yesterday) decliners++;
+    }
+
+    const result = buildBalancedPortfolio({
+      budgetToman: parsed.data.budget_toman,
+      instruments: store.instruments,
+      barsByIns: store.barsByIns,
+      snapshotsByIns: store.snapshotsByIns,
+      latestScores: store.latestScores,
+      sessionDate: store.sessionDate,
+      fetchedAt: store.fetchedAt,
+      advancers,
+      decliners,
+    });
+
+    res.json(envelope(result));
   });
 
   // Central error handler (no stack traces leaked to client)

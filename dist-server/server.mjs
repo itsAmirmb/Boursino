@@ -995,6 +995,601 @@ function filterAndQuarantineBars(bars, runId, todayIso) {
   return { accepted, quarantined };
 }
 
+// server/portfolio.ts
+var PORTFOLIO_RULES = {
+  /** Estimated Tehran Stock Exchange buy transaction fee (0.3712%). */
+  buyFeeRate: 3712e-6,
+  /** Realistic minimum purchase order size on TSE in Toman (500,000 Toman = 5M Rial). */
+  minOrderToman: 5e5,
+  /** Minimum budget recommended for multi-sector diversification in Toman. */
+  minDiversifiedBudgetToman: 2e6,
+  /** Minimum data confidence required to include a stock in an executable portfolio. */
+  minConfidenceScore: 45,
+  /** Default hard cap on any single sector weight (%). */
+  maxSectorWeightPct: 35,
+  /** Default hard cap on any single stock weight when >= 5 positions (%). */
+  maxStockWeightPct: 25,
+  /** Intra-sector Spearman correlation threshold above which we prefer an uncorrelated peer. */
+  intraSectorHighCorr: 0.78,
+  /** Minimum paired clean daily returns for correlation calculation (reuses ECO-FR-08 rule). */
+  minPairedCorrSessions: SCORING_CONFIG.correlation.min_paired_sessions
+};
+function median2(values) {
+  if (values.length === 0) return 0;
+  const s = [...values].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 === 0 ? (s[m - 1] + s[m]) / 2 : s[m];
+}
+function fmtTomanFa(val) {
+  return toPersianDigits(Math.round(val).toLocaleString("en-US"));
+}
+function capAndNormalizeWeights(rawWeights, maxWeight) {
+  const n = rawWeights.length;
+  const weights = new Array(n).fill(0);
+  const capped = new Array(n).fill(false);
+  if (n === 0) return { weights, capped };
+  const effectiveCap = Math.max(maxWeight, 1 / n);
+  const active = new Set(rawWeights.map((_, i) => i));
+  let remainingMass = 1;
+  while (active.size > 0) {
+    let sumRaw = 0;
+    for (const i of active) sumRaw += Math.max(1e-4, rawWeights[i]);
+    let newlyCapped = false;
+    for (const i of [...active]) {
+      const share = Math.max(1e-4, rawWeights[i]) / sumRaw * remainingMass;
+      if (share > effectiveCap + 1e-9) {
+        weights[i] = effectiveCap;
+        capped[i] = true;
+        remainingMass -= effectiveCap;
+        active.delete(i);
+        newlyCapped = true;
+      }
+    }
+    if (!newlyCapped) {
+      for (const i of active) {
+        weights[i] = Math.max(1e-4, rawWeights[i]) / sumRaw * remainingMass;
+      }
+      break;
+    }
+  }
+  return { weights, capped };
+}
+function buildDailyReturnMap(bars) {
+  const adj = adjustBars(bars, SCORING_CONFIG.adjustment_gap_threshold);
+  const traded = adj.filter((b) => b.trades > 0).slice(-65);
+  const clean = computeCleanDailyReturns(
+    traded.map((b) => ({ date: b.date, value: b.adj_close })),
+    SCORING_CONFIG.closure_gap_calendar_days
+  );
+  return new Map(clean.map((r) => [r.date, r.ret]));
+}
+function computePairCorrelation(mapA, mapB) {
+  const xs = [];
+  const ys = [];
+  for (const [date, valA] of mapA.entries()) {
+    const valB = mapB.get(date);
+    if (valB !== void 0) {
+      xs.push(valA);
+      ys.push(valB);
+    }
+  }
+  const res = spearmanCorrelation(xs, ys, PORTFOLIO_RULES.minPairedCorrSessions);
+  return { value: res.value, n: res.n };
+}
+function buildBalancedPortfolio(input) {
+  const budgetToman = Math.floor(input.budgetToman);
+  const budgetRial = budgetToman * 10;
+  const buyFeeRate = PORTFOLIO_RULES.buyFeeRate;
+  const minOrderRial = PORTFOLIO_RULES.minOrderToman * 10;
+  const configHash = getConfigHash(SCORING_CONFIG);
+  const scoreByIns = new Map(input.latestScores.map((s) => [s.ins_code, s]));
+  const excludedStocks = [];
+  const excludedSectors = [];
+  const limitations = [];
+  const isDefensiveMarket = input.decliners > input.advancers;
+  const marketRegimeFa = isDefensiveMarket ? "\u0628\u0627\u0632\u0627\u0631 \u0645\u062A\u0645\u0627\u06CC\u0644 \u0628\u0647 \u0627\u062D\u062A\u06CC\u0627\u0637 (\u062A\u0639\u062F\u0627\u062F \u0646\u0645\u0627\u062F\u0647\u0627\u06CC \u0645\u0646\u0641\u06CC \u0628\u06CC\u0634\u062A\u0631 \u0627\u0632 \u0645\u062B\u0628\u062A \u0627\u0633\u062A\u061B \u0648\u0632\u0646 \u0628\u06CC\u0634\u062A\u0631 \u0628\u0647 \u0635\u0646\u0627\u06CC\u0639 \u06A9\u0645\u200C\u0631\u06CC\u0633\u06A9\u200C\u062A\u0631)" : "\u0628\u0627\u0632\u0627\u0631 \u0645\u062A\u0639\u0627\u062F\u0644 \u06CC\u0627 \u0631\u0648\u200C\u0628\u0647\u200C\u0631\u0634\u062F (\u062A\u0631\u06A9\u06CC\u0628 \u0645\u062A\u0648\u0627\u0632\u0646 \u06A9\u06CC\u0641\u06CC\u062A \u0627\u0645\u062A\u06CC\u0627\u0632\u060C \u0646\u0642\u062F\u0634\u0648\u0646\u062F\u06AF\u06CC \u0648 \u06A9\u0646\u062A\u0631\u0644 \u0631\u06CC\u0633\u06A9)";
+  if (budgetToman < PORTFOLIO_RULES.minOrderToman) {
+    limitations.push(
+      `\u0628\u0648\u062F\u062C\u0647 \u0648\u0627\u0631\u062F\u0634\u062F\u0647 (${fmtTomanFa(budgetToman)} \u062A\u0648\u0645\u0627\u0646) \u06A9\u0645\u062A\u0631 \u0627\u0632 \u062D\u062F\u0627\u0642\u0644 \u0633\u0641\u0627\u0631\u0634 \u0645\u0631\u0633\u0648\u0645 \u0628\u0648\u0631\u0633 \u062A\u0647\u0631\u0627\u0646 (${fmtTomanFa(PORTFOLIO_RULES.minOrderToman)} \u062A\u0648\u0645\u0627\u0646) \u0627\u0633\u062A \u0648 \u0627\u0645\u06A9\u0627\u0646 \u0633\u0627\u062E\u062A \u0633\u0628\u062F \u0642\u0627\u0628\u0644 \u0645\u0639\u0627\u0645\u0644\u0647 \u0648\u062C\u0648\u062F \u0646\u062F\u0627\u0631\u062F.`
+    );
+    return {
+      budget_toman: budgetToman,
+      budget_rial: budgetRial,
+      total_allocated_toman: 0,
+      total_principal_toman: 0,
+      total_estimated_fee_toman: 0,
+      remaining_cash_toman: budgetToman,
+      cash_weight_pct: 100,
+      allocated_weight_pct: 0,
+      buy_fee_rate_pct: Number((buyFeeRate * 100).toFixed(4)),
+      min_order_toman: PORTFOLIO_RULES.minOrderToman,
+      selected_stock_count: 0,
+      represented_sector_count: 0,
+      total_available_sector_count: 0,
+      weighted_avg_score: null,
+      weighted_avg_risk: null,
+      weighted_avg_confidence: null,
+      sector_hhi: 0,
+      stock_hhi: 0,
+      effective_sectors: 0,
+      effective_stocks: 0,
+      diversification_rating_fa: "\u0646\u0627\u0645\u0645\u06A9\u0646 (\u0628\u0648\u062F\u062C\u0647 \u0646\u0627\u06A9\u0627\u0641\u06CC)",
+      market_regime_fa: marketRegimeFa,
+      sufficient_for_diversification: false,
+      limitations_fa: limitations,
+      data_timestamp: input.fetchedAt,
+      session_date: input.sessionDate,
+      method_version: SCORING_CONFIG.version,
+      config_hash: configHash,
+      positions: [],
+      sectors: [],
+      excluded_sectors: [],
+      excluded_stocks: []
+    };
+  }
+  const allIndustries = /* @__PURE__ */ new Set();
+  const eligibleByIndustry = /* @__PURE__ */ new Map();
+  const stockRetMaps = /* @__PURE__ */ new Map();
+  for (const ins of input.instruments) {
+    if (ins.is_reference) {
+      excludedStocks.push({
+        name: ins.name,
+        symbol: ins.symbol,
+        industry: ins.industry,
+        reason_fa: "\u0627\u0628\u0632\u0627\u0631 \u0645\u0631\u062C\u0639 (\u0635\u0646\u062F\u0648\u0642 \u0637\u0644\u0627)\u061B \u0628\u0631\u0627\u06CC \u0645\u0642\u0627\u06CC\u0633\u0647 \u0628\u06CC\u0646\u200C\u0628\u0627\u0632\u0627\u0631\u06CC \u0646\u06AF\u0647\u062F\u0627\u0631\u06CC \u0645\u06CC\u200C\u0634\u0648\u062F \u0648 \u0648\u0627\u0631\u062F \u0633\u0628\u062F \u0633\u0647\u0627\u0645 \u0646\u0645\u06CC\u200C\u0634\u0648\u062F."
+      });
+      continue;
+    }
+    allIndustries.add(ins.industry);
+    const snap = input.snapshotsByIns.get(ins.ins_code);
+    const sr = scoreByIns.get(ins.ins_code);
+    if (!snap || snap.close <= 0 || !Number.isFinite(snap.close)) {
+      excludedStocks.push({
+        name: ins.name,
+        symbol: ins.symbol,
+        industry: ins.industry,
+        reason_fa: "\u0642\u06CC\u0645\u062A \u067E\u0627\u06CC\u0627\u0646\u06CC \u0645\u0639\u062A\u0628\u0631 \u062F\u0631 \u062F\u0633\u062A\u0631\u0633 \u0646\u06CC\u0633\u062A."
+      });
+      continue;
+    }
+    if (snap.is_halted || snap.trades <= 0) {
+      excludedStocks.push({
+        name: ins.name,
+        symbol: ins.symbol,
+        industry: ins.industry,
+        reason_fa: "\u0646\u0645\u0627\u062F \u0645\u062A\u0648\u0642\u0641 \u06CC\u0627 \u0628\u062F\u0648\u0646 \u0645\u0639\u0627\u0645\u0644\u0647 \u062F\u0631 \u0646\u0634\u0633\u062A \u0627\u062E\u06CC\u0631 \u0627\u0633\u062A."
+      });
+      continue;
+    }
+    if (!sr || !sr.eligible || sr.score === null) {
+      excludedStocks.push({
+        name: ins.name,
+        symbol: ins.symbol,
+        industry: ins.industry,
+        reason_fa: sr?.not_scored_reason || "\u0633\u0647\u0645 \u0634\u0631\u0627\u06CC\u0637 \u067E\u0627\u06CC\u0647 \u0627\u0645\u062A\u06CC\u0627\u0632\u062F\u0647\u06CC \u0631\u0627 \u0646\u062F\u0627\u0631\u062F."
+      });
+      continue;
+    }
+    if ((sr.confidence_score ?? 0) < PORTFOLIO_RULES.minConfidenceScore) {
+      excludedStocks.push({
+        name: ins.name,
+        symbol: ins.symbol,
+        industry: ins.industry,
+        reason_fa: `\u0627\u0637\u0645\u06CC\u0646\u0627\u0646 \u062F\u0627\u062F\u0647 \u067E\u0627\u06CC\u06CC\u0646 \u0627\u0633\u062A (${toPersianDigits(sr.confidence_score ?? 0)} \u0627\u0632 \u06F1\u06F0\u06F0\u061B \u062D\u062F\u0627\u0642\u0644 ${toPersianDigits(PORTFOLIO_RULES.minConfidenceScore)} \u0644\u0627\u0632\u0645 \u0627\u0633\u062A).`
+      });
+      continue;
+    }
+    if (snap.close * (1 + buyFeeRate) > budgetRial) {
+      excludedStocks.push({
+        name: ins.name,
+        symbol: ins.symbol,
+        industry: ins.industry,
+        reason_fa: "\u0642\u06CC\u0645\u062A \u06CC\u06A9 \u0633\u0647\u0645 \u0628\u0647 \u0647\u0645\u0631\u0627\u0647 \u06A9\u0627\u0631\u0645\u0632\u062F \u0628\u06CC\u0634 \u0627\u0632 \u06A9\u0644 \u0628\u0648\u062F\u062C\u0647 \u0627\u0633\u062A."
+      });
+      continue;
+    }
+    const arr = eligibleByIndustry.get(ins.industry) || [];
+    arr.push(sr);
+    eligibleByIndustry.set(ins.industry, arr);
+    const bars = input.barsByIns.get(ins.ins_code) || [];
+    if (bars.length >= 25) {
+      stockRetMaps.set(ins.ins_code, buildDailyReturnMap(bars));
+    }
+  }
+  for (const ind of allIndustries) {
+    if (!eligibleByIndustry.has(ind)) {
+      excludedSectors.push({
+        name: ind,
+        reason_fa: "\u0647\u06CC\u0686 \u0633\u0647\u0645 \u0648\u0627\u062C\u062F \u0634\u0631\u0627\u06CC\u0637 \u0648 \u062F\u0627\u0631\u0627\u06CC \u062F\u0627\u062F\u0647 \u0645\u0639\u062A\u0628\u0631 \u0628\u0631\u0627\u06CC \u062A\u062E\u0635\u06CC\u0635 \u062F\u0631 \u0627\u06CC\u0646 \u0635\u0646\u0639\u062A \u0648\u062C\u0648\u062F \u0646\u062F\u0627\u0634\u062A."
+      });
+    }
+  }
+  const sectorCandidates = [];
+  for (const [industry, list] of eligibleByIndustry.entries()) {
+    const nonBuyQueue = list.filter((s) => !input.snapshotsByIns.get(s.ins_code)?.probable_buy_queue);
+    const pool = nonBuyQueue.length > 0 ? nonBuyQueue : list;
+    if (nonBuyQueue.length > 0 && nonBuyQueue.length < list.length) {
+      for (const q of list.filter((s) => input.snapshotsByIns.get(s.ins_code)?.probable_buy_queue)) {
+        excludedStocks.push({
+          name: q.name,
+          symbol: q.symbol,
+          industry,
+          reason_fa: "\u062F\u0631 \u0635\u0641 \u062E\u0631\u06CC\u062F \u0627\u062D\u062A\u0645\u0627\u0644\u06CC \u0642\u0631\u0627\u0631 \u062F\u0627\u0631\u062F \u0648 \u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646 \u0642\u0627\u0628\u0644 \u0645\u0639\u0627\u0645\u0644\u0647 \u062F\u0631 \u0647\u0645\u06CC\u0646 \u0635\u0646\u0639\u062A \u0645\u0648\u062C\u0648\u062F \u0627\u0633\u062A."
+        });
+      }
+    }
+    const ranked = [...pool].sort((a, b) => {
+      const qa = (a.score ?? 0) + Math.min(3, Math.log10(Math.max(1, a.median_value_20 / 1e9)));
+      const qb = (b.score ?? 0) + Math.min(3, Math.log10(Math.max(1, b.median_value_20 / 1e9)));
+      return qb - qa;
+    });
+    const topSlice = ranked.slice(0, Math.min(2, ranked.length));
+    const avgScore = topSlice.reduce((a, b) => a + (b.score ?? 50), 0) / topSlice.length;
+    const avgRisk = topSlice.reduce((a, b) => a + (b.risk_score ?? 50), 0) / topSlice.length;
+    const medVal = median2(ranked.map((r) => r.median_value_20));
+    const byDate = /* @__PURE__ */ new Map();
+    for (const s of ranked) {
+      const rm = stockRetMaps.get(s.ins_code);
+      if (!rm) continue;
+      for (const [d, ret] of rm.entries()) {
+        const arr = byDate.get(d) || [];
+        arr.push(ret);
+        byDate.set(d, arr);
+      }
+    }
+    const retMap = /* @__PURE__ */ new Map();
+    for (const [d, vals] of byDate.entries()) {
+      retMap.set(d, median2(vals));
+    }
+    sectorCandidates.push({
+      industry,
+      candidates: ranked,
+      avgScore,
+      avgRisk,
+      medianValRial: medVal,
+      retMap,
+      avgCorrToOthers: null,
+      corrSampleN: 0,
+      rawWeight: 1
+    });
+  }
+  for (let i = 0; i < sectorCandidates.length; i++) {
+    const corrValues = [];
+    let minN = Infinity;
+    for (let j = 0; j < sectorCandidates.length; j++) {
+      if (i === j) continue;
+      const { value, n } = computePairCorrelation(sectorCandidates[i].retMap, sectorCandidates[j].retMap);
+      if (value !== null) {
+        corrValues.push(value);
+        if (n < minN) minN = n;
+      }
+    }
+    const avgCorr = corrValues.length > 0 ? corrValues.reduce((a, b) => a + b, 0) / corrValues.length : null;
+    sectorCandidates[i].avgCorrToOthers = avgCorr !== null ? Number(avgCorr.toFixed(3)) : null;
+    sectorCandidates[i].corrSampleN = minN === Infinity ? 0 : minN;
+    const sc = sectorCandidates[i];
+    const scoreFactor = Math.pow(Math.max(20, sc.avgScore) / 50, 1.8);
+    const liqFactor = Math.pow(Math.max(0.5, Math.min(2.5, Math.log10(Math.max(10, sc.medianValRial / 1e9)))), 0.35);
+    const riskExp = isDefensiveMarket ? 1.5 : 1;
+    const riskFactor = Math.pow(1 / (1 + sc.avgRisk / 100), riskExp);
+    const oppFactor = Math.min(1.25, 0.75 + 0.12 * sc.candidates.length);
+    const corrPenalty = avgCorr !== null && avgCorr > 0.25 ? Math.max(0.65, 1 - 0.35 * avgCorr) : 1;
+    sc.rawWeight = scoreFactor * liqFactor * riskFactor * oppFactor * corrPenalty;
+  }
+  sectorCandidates.sort((a, b) => b.rawWeight - a.rawWeight);
+  const maxSectorsByBudget = Math.max(1, Math.floor(budgetToman / PORTFOLIO_RULES.minOrderToman));
+  const activeSectors = sectorCandidates.slice(0, maxSectorsByBudget);
+  const droppedSectors = sectorCandidates.slice(maxSectorsByBudget);
+  for (const ds of droppedSectors) {
+    excludedSectors.push({
+      name: ds.industry,
+      reason_fa: `\u0628\u0647 \u062F\u0644\u06CC\u0644 \u0645\u062D\u062F\u0648\u062F\u06CC\u062A \u0628\u0648\u062F\u062C\u0647 (\u062D\u062F\u0627\u0642\u0644 ${fmtTomanFa(PORTFOLIO_RULES.minOrderToman)} \u062A\u0648\u0645\u0627\u0646 \u0628\u0631\u0627\u06CC \u0647\u0631 \u062C\u0627\u06CC\u06AF\u0627\u0647)\u060C \u0627\u0648\u0644\u0648\u06CC\u062A \u0628\u0627 \u0635\u0646\u0627\u06CC\u0639 \u062C\u0630\u0627\u0628\u200C\u062A\u0631 \u0628\u0648\u062F.`
+    });
+  }
+  if (budgetToman < PORTFOLIO_RULES.minDiversifiedBudgetToman || activeSectors.length < 3) {
+    limitations.push(
+      `\u0628\u0627 \u0628\u0648\u062F\u062C\u0647 ${fmtTomanFa(budgetToman)} \u062A\u0648\u0645\u0627\u0646 \u062A\u0646\u0647\u0627 \u0627\u0645\u06A9\u0627\u0646 \u062A\u0646\u0648\u0639\u200C\u0628\u062E\u0634\u06CC \u062F\u0631 ${toPersianDigits(activeSectors.length)} \u0635\u0646\u0639\u062A \u0648\u062C\u0648\u062F \u062F\u0627\u0631\u062F. \u0628\u0631\u0627\u06CC \u062A\u0646\u0648\u0639\u200C\u0628\u062E\u0634\u06CC \u0645\u0624\u062B\u0631\u062A\u0631\u060C \u062D\u062F\u0627\u0642\u0644 ${fmtTomanFa(PORTFOLIO_RULES.minDiversifiedBudgetToman)} \u062A\u0648\u0645\u0627\u0646 \u062A\u0648\u0635\u06CC\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F.`
+    );
+  }
+  const maxSecWeightFrac = activeSectors.length >= 3 ? PORTFOLIO_RULES.maxSectorWeightPct / 100 : activeSectors.length === 2 ? 0.6 : 1;
+  const { weights: secWeights, capped: secCapped } = capAndNormalizeWeights(
+    activeSectors.map((s) => s.rawWeight),
+    maxSecWeightFrac
+  );
+  const planned = [];
+  for (let sIdx = 0; sIdx < activeSectors.length; sIdx++) {
+    const sec = activeSectors[sIdx];
+    const secBudgetRial = Math.floor(budgetRial * secWeights[sIdx]);
+    const maxStocksInSector = Math.max(
+      1,
+      Math.min(
+        3,
+        sec.candidates.length,
+        Math.floor(secBudgetRial / minOrderRial)
+      )
+    );
+    const selected = [];
+    const remaining = [...sec.candidates];
+    while (selected.length < maxStocksInSector && remaining.length > 0) {
+      if (selected.length === 0) {
+        const first = remaining.shift();
+        selected.push({ sr: first, corrNote: null, sectorRank: 1 });
+        continue;
+      }
+      let chosenIdx = 0;
+      let corrNote = null;
+      const topCandidate = remaining[0];
+      const topScore = topCandidate.score ?? 0;
+      const topMap = stockRetMaps.get(topCandidate.ins_code);
+      if (topMap) {
+        const maxCorrWithSelected = selected.reduce((maxC, sel) => {
+          const selMap = stockRetMaps.get(sel.sr.ins_code);
+          if (!selMap) return maxC;
+          const { value } = computePairCorrelation(topMap, selMap);
+          return value !== null ? Math.max(maxC, value) : maxC;
+        }, -1);
+        if (maxCorrWithSelected > PORTFOLIO_RULES.intraSectorHighCorr) {
+          for (let k = 1; k < remaining.length; k++) {
+            const alt = remaining[k];
+            if (topScore - (alt.score ?? 0) > 12) break;
+            const altMap = stockRetMaps.get(alt.ins_code);
+            if (!altMap) continue;
+            const altMaxCorr = selected.reduce((maxC, sel) => {
+              const selMap = stockRetMaps.get(sel.sr.ins_code);
+              if (!selMap) return maxC;
+              const { value } = computePairCorrelation(altMap, selMap);
+              return value !== null ? Math.max(maxC, value) : maxC;
+            }, -1);
+            if (altMaxCorr < maxCorrWithSelected - 0.1) {
+              chosenIdx = k;
+              corrNote = `\u0628\u0647 \u062F\u0644\u06CC\u0644 \u0647\u0645\u0628\u0633\u062A\u06AF\u06CC \u06A9\u0645\u062A\u0631 \u0628\u0627 \u0633\u0647\u0645\u200C\u0647\u0627\u06CC \u0645\u0646\u062A\u062E\u0628 \u0647\u0645\u06CC\u0646 \u0635\u0646\u0639\u062A (\u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646 ${topCandidate.symbol} \u0628\u0627 \u0647\u0645\u0628\u0633\u062A\u06AF\u06CC ${toPersianDigits(maxCorrWithSelected.toFixed(2))}) \u0627\u0646\u062A\u062E\u0627\u0628 \u0634\u062F.`;
+              break;
+            }
+          }
+        }
+      }
+      const chosen = remaining.splice(chosenIdx, 1)[0];
+      const rankInSec = sec.candidates.findIndex((c) => c.ins_code === chosen.ins_code) + 1;
+      selected.push({ sr: chosen, corrNote, sectorRank: rankInSec });
+    }
+    for (const leftover of remaining) {
+      const rIdx = sec.candidates.findIndex((c) => c.ins_code === leftover.ins_code) + 1;
+      excludedStocks.push({
+        name: leftover.name,
+        symbol: leftover.symbol,
+        industry: sec.industry,
+        reason_fa: `\u062F\u0631 \u0631\u062A\u0628\u0647 ${toPersianDigits(rIdx)} \u0635\u0646\u0639\u062A \u0642\u0631\u0627\u0631 \u06AF\u0631\u0641\u062A\u061B \u0627\u0648\u0644\u0648\u06CC\u062A \u0628\u0627 \u0633\u0647\u0645\u200C\u0647\u0627\u06CC \u0628\u0631\u062A\u0631 \u06CC\u0627 \u06A9\u0645\u200C\u0647\u0645\u0628\u0633\u062A\u0647\u200C\u062A\u0631 \u062F\u0631 \u0645\u062D\u062F\u0648\u062F\u0647 \u0628\u0648\u062F\u062C\u0647 \u0627\u06CC\u0646 \u0635\u0646\u0639\u062A \u0628\u0648\u062F.`
+      });
+    }
+    const stockRawWeights = selected.map(({ sr }) => {
+      const sFactor = Math.pow(Math.max(20, sr.score ?? 50) / 50, 2);
+      const rFactor = 1 / (1 + (sr.risk_score ?? 50) / 100);
+      const lFactor = Math.pow(Math.max(0.5, Math.log10(Math.max(10, sr.median_value_20 / 1e9))), 0.3);
+      return sFactor * rFactor * lFactor;
+    });
+    const sumStockRaw = stockRawWeights.reduce((a, b) => a + b, 0);
+    selected.forEach(({ sr, corrNote, sectorRank }, idx) => {
+      const snap = input.snapshotsByIns.get(sr.ins_code);
+      const targetRial = Math.floor(stockRawWeights[idx] / sumStockRaw * secBudgetRial);
+      planned.push({
+        sectorIdx: sIdx,
+        sectorRank,
+        sectorEligibleCount: sec.candidates.length,
+        scoreResult: sr,
+        priceRial: snap.close,
+        targetRial,
+        rawStockWeight: secWeights[sIdx] * stockRawWeights[idx] / sumStockRaw,
+        corrNoteFa: corrNote
+      });
+    });
+  }
+  const maxStockFrac = planned.length >= 5 ? PORTFOLIO_RULES.maxStockWeightPct / 100 : planned.length >= 3 ? 0.35 : planned.length === 2 ? 0.55 : 1;
+  const { weights: globalStockWeights } = capAndNormalizeWeights(
+    planned.map((p) => p.rawStockWeight),
+    maxStockFrac
+  );
+  planned.forEach((p, i) => {
+    p.targetRial = Math.floor(budgetRial * globalStockWeights[i]);
+  });
+  const calcCostRial = (shares, priceRial) => {
+    const principal = shares * priceRial;
+    const fee = Math.round(principal * buyFeeRate);
+    return { principal, fee, total: principal + fee };
+  };
+  const sharesArr = planned.map((p) => {
+    const unitCost = p.priceRial * (1 + buyFeeRate);
+    let q = Math.floor(p.targetRial / unitCost);
+    while (q > 0 && calcCostRial(q, p.priceRial).total > p.targetRial) q--;
+    return q;
+  });
+  let spentRial = planned.reduce((acc, p, i) => acc + calcCostRial(sharesArr[i], p.priceRial).total, 0);
+  const maxCapRial = Math.floor(budgetRial * maxStockFrac);
+  let sweepGuard = 0;
+  while (sweepGuard < 5e3) {
+    sweepGuard++;
+    const cashLeft = budgetRial - spentRial;
+    let bestIdx = -1;
+    let bestGap = -Infinity;
+    for (let i = 0; i < planned.length; i++) {
+      const p2 = planned[i];
+      const currCost2 = calcCostRial(sharesArr[i], p2.priceRial).total;
+      const nextCost2 = calcCostRial(sharesArr[i] + 1, p2.priceRial).total;
+      const delta = nextCost2 - currCost2;
+      if (delta <= cashLeft && nextCost2 <= maxCapRial) {
+        const gap = p2.targetRial - currCost2;
+        if (gap > bestGap) {
+          bestGap = gap;
+          bestIdx = i;
+        }
+      }
+    }
+    if (bestIdx === -1) break;
+    const p = planned[bestIdx];
+    const currCost = calcCostRial(sharesArr[bestIdx], p.priceRial).total;
+    const nextCost = calcCostRial(sharesArr[bestIdx] + 1, p.priceRial).total;
+    sharesArr[bestIdx] += 1;
+    spentRial += nextCost - currCost;
+  }
+  const positions = [];
+  let totalPrincipalRial = 0;
+  let totalFeeRial = 0;
+  let totalAllocatedRial = 0;
+  for (let i = 0; i < planned.length; i++) {
+    const qty = sharesArr[i];
+    const p = planned[i];
+    if (qty <= 0) {
+      excludedStocks.push({
+        name: p.scoreResult.name,
+        symbol: p.scoreResult.symbol,
+        industry: p.scoreResult.industry,
+        reason_fa: "\u0633\u0647\u0645 \u0628\u0648\u062F\u062C\u0647 \u062A\u062E\u0635\u06CC\u0635\u200C\u06CC\u0627\u0641\u062A\u0647 \u0628\u0631\u0627\u06CC \u062E\u0631\u06CC\u062F \u062D\u062F\u0627\u0642\u0644 \u06CC\u06A9 \u0633\u0647\u0645 \u06A9\u0627\u0641\u06CC \u0646\u0628\u0648\u062F."
+      });
+      continue;
+    }
+    const { principal, fee, total } = calcCostRial(qty, p.priceRial);
+    totalPrincipalRial += principal;
+    totalFeeRial += fee;
+    totalAllocatedRial += total;
+    const sr = p.scoreResult;
+    const sec = activeSectors[p.sectorIdx];
+    const riskFlags = sr.flags.map((f) => f.label_fa);
+    const riskText = sr.risk_level === "high" ? "\u0631\u06CC\u0633\u06A9 \u0628\u0627\u0644\u0627" : sr.risk_level === "medium" ? "\u0631\u06CC\u0633\u06A9 \u0645\u062A\u0648\u0633\u0637" : "\u0631\u06CC\u0633\u06A9 \u067E\u0627\u06CC\u06CC\u0646";
+    positions.push({
+      ins_code: sr.ins_code,
+      symbol: sr.symbol,
+      name: sr.name,
+      industry: sr.industry,
+      market: sr.market,
+      score: sr.score,
+      overall_rank: sr.rank,
+      sector_rank: p.sectorRank,
+      sector_eligible_count: p.sectorEligibleCount,
+      risk_score: sr.risk_score ?? 50,
+      risk_level: sr.risk_level ?? "medium",
+      confidence_score: sr.confidence_score ?? 0,
+      confidence_level: sr.confidence_level ?? "low",
+      median_value_20_toman: Math.round(sr.median_value_20 / 10),
+      current_price_rial: p.priceRial,
+      current_price_toman: Number((p.priceRial / 10).toFixed(1)),
+      share_quantity: qty,
+      principal_cost_toman: Math.round(principal / 10),
+      estimated_fee_toman: Math.round(fee / 10),
+      estimated_cost_toman: Math.round(total / 10),
+      target_allocation_toman: Math.round(p.targetRial / 10),
+      portfolio_weight_pct: Number((total / budgetRial * 100).toFixed(2)),
+      sector_weight_pct: 0,
+      // filled below
+      flags: sr.flags,
+      explanation: {
+        why_selected_fa: `\u0628\u0627 \u0627\u0645\u062A\u06CC\u0627\u0632 ${toPersianDigits(sr.score.toFixed(1))}\u060C \u0645\u06CC\u0627\u0646\u0647 \u0627\u0631\u0632\u0634 \u06F2\u06F0 \u0631\u0648\u0632\u0647 ${fmtTomanFa(sr.median_value_20 / 1e10)} \u0645\u06CC\u0644\u06CC\u0627\u0631\u062F \u062A\u0648\u0645\u0627\u0646 \u0648 \u0627\u0637\u0645\u06CC\u0646\u0627\u0646 \u062F\u0627\u062F\u0647 ${toPersianDigits(sr.confidence_score ?? 0)} \u0627\u0646\u062A\u062E\u0627\u0628 \u0634\u062F.${p.corrNoteFa ? ` ${p.corrNoteFa}` : ""}`,
+        sector_rank_fa: `\u0631\u062A\u0628\u0647 ${toPersianDigits(p.sectorRank)} \u0627\u0632 ${toPersianDigits(p.sectorEligibleCount)} \u0633\u0647\u0645 \u0648\u0627\u062C\u062F \u0634\u0631\u0627\u06CC\u0637 \u062F\u0631 \u0635\u0646\u0639\u062A \xAB${sr.industry}\xBB.`,
+        diversification_fa: sec.avgCorrToOthers !== null ? `\u067E\u0648\u0634\u0634 \u0635\u0646\u0639\u062A \xAB${sr.industry}\xBB \u0628\u0627 \u0645\u06CC\u0627\u0646\u06AF\u06CC\u0646 \u0647\u0645\u0628\u0633\u062A\u06AF\u06CC ${toPersianDigits(sec.avgCorrToOthers.toFixed(2))} \u0646\u0633\u0628\u062A \u0628\u0647 \u0633\u0627\u06CC\u0631 \u0635\u0646\u0627\u06CC\u0639 (n=${toPersianDigits(sec.corrSampleN)}).` : `\u067E\u0648\u0634\u0634 \u0635\u0646\u0639\u062A \xAB${sr.industry}\xBB \u062C\u0647\u062A \u06A9\u0627\u0647\u0634 \u062A\u0645\u0631\u06A9\u0632 \u062F\u0631 \u06CC\u06A9 \u0628\u062E\u0634 \u0648\u0627\u062D\u062F.`,
+        main_risks_fa: riskFlags.length > 0 ? `${riskText} (\u0634\u0627\u062E\u0635 \u0631\u06CC\u0633\u06A9 ${toPersianDigits(sr.risk_score ?? 0)}) \xB7 \u0647\u0634\u062F\u0627\u0631\u0647\u0627: ${riskFlags.slice(0, 2).join("\u060C ")}.` : `${riskText} (\u0634\u0627\u062E\u0635 \u0631\u06CC\u0633\u06A9 ${toPersianDigits(sr.risk_score ?? 0)})\u061B \u0641\u0627\u0642\u062F \u0647\u0634\u062F\u0627\u0631 \u0641\u0648\u0631\u06CC \u062F\u0631 \u062F\u0627\u062F\u0647 \u0630\u062E\u06CC\u0631\u0647\u200C\u0634\u062F\u0647.`
+      }
+    });
+  }
+  const sectorMap = /* @__PURE__ */ new Map();
+  for (const pos of positions) {
+    const arr = sectorMap.get(pos.industry) || [];
+    arr.push(pos);
+    sectorMap.set(pos.industry, arr);
+  }
+  const sectors = activeSectors.filter((s) => sectorMap.has(s.industry)).map((s) => {
+    const idx = activeSectors.indexOf(s);
+    const list = sectorMap.get(s.industry);
+    const allocToman = list.reduce((a, b) => a + b.estimated_cost_toman, 0);
+    const weightPct = allocToman / budgetToman * 100;
+    const avgScore = list.reduce((a, b) => a + b.score, 0) / list.length;
+    const avgRisk = list.reduce((a, b) => a + b.risk_score, 0) / list.length;
+    for (const pos of list) {
+      pos.sector_weight_pct = allocToman > 0 ? Number((pos.estimated_cost_toman / allocToman * 100).toFixed(1)) : 0;
+    }
+    const rationaleParts = [
+      `\u0645\u06CC\u0627\u0646\u06AF\u06CC\u0646 \u0627\u0645\u062A\u06CC\u0627\u0632 ${toPersianDigits(avgScore.toFixed(1))}`,
+      `\u0645\u06CC\u0627\u0646\u06AF\u06CC\u0646 \u0631\u06CC\u0633\u06A9 ${toPersianDigits(Math.round(avgRisk))}`
+    ];
+    if (s.avgCorrToOthers !== null) {
+      rationaleParts.push(`\u0647\u0645\u0628\u0633\u062A\u06AF\u06CC ${toPersianDigits(s.avgCorrToOthers.toFixed(2))} \u0628\u0627 \u0633\u0627\u06CC\u0631 \u0635\u0646\u0627\u06CC\u0639`);
+    }
+    if (secCapped[idx]) {
+      rationaleParts.push("\u0645\u062D\u062F\u0648\u062F\u0634\u062F\u0647 \u0628\u0627 \u0633\u0642\u0641 \u062A\u0645\u0631\u06A9\u0632 \u0635\u0646\u0639\u062A");
+    }
+    return {
+      industry: s.industry,
+      allocated_toman: allocToman,
+      target_allocated_toman: Math.round(budgetToman * secWeights[idx]),
+      weight_pct: Number(weightPct.toFixed(2)),
+      stock_count: list.length,
+      eligible_count: s.candidates.length,
+      avg_score: Number(avgScore.toFixed(2)),
+      avg_risk_score: Math.round(avgRisk),
+      avg_corr_to_others: s.avgCorrToOthers,
+      corr_sample_n: s.corrSampleN,
+      capped: secCapped[idx],
+      rationale_fa: rationaleParts.join(" \xB7 ")
+    };
+  }).sort((a, b) => b.allocated_toman - a.allocated_toman);
+  const totalPrincipalToman = positions.reduce((a, p) => a + p.principal_cost_toman, 0);
+  const totalFeeToman = positions.reduce((a, p) => a + p.estimated_fee_toman, 0);
+  const totalAllocatedToman = positions.reduce((a, p) => a + p.estimated_cost_toman, 0);
+  const remainingCashToman = Math.max(0, budgetToman - totalAllocatedToman);
+  const weightedAvgScore = totalAllocatedToman > 0 ? Number(
+    (positions.reduce((a, p) => a + p.score * p.estimated_cost_toman, 0) / totalAllocatedToman).toFixed(2)
+  ) : null;
+  const weightedAvgRisk = totalAllocatedToman > 0 ? Math.round(
+    positions.reduce((a, p) => a + p.risk_score * p.estimated_cost_toman, 0) / totalAllocatedToman
+  ) : null;
+  const weightedAvgConfidence = totalAllocatedToman > 0 ? Math.round(
+    positions.reduce((a, p) => a + p.confidence_score * p.estimated_cost_toman, 0) / totalAllocatedToman
+  ) : null;
+  const sectorHhi = totalAllocatedToman > 0 ? sectors.reduce((a, s) => a + Math.pow(s.allocated_toman / totalAllocatedToman, 2), 0) : 0;
+  const stockHhi = totalAllocatedToman > 0 ? positions.reduce((a, p) => a + Math.pow(p.estimated_cost_toman / totalAllocatedToman, 2), 0) : 0;
+  const effectiveSectors = sectorHhi > 0 ? Number((1 / sectorHhi).toFixed(2)) : 0;
+  const effectiveStocks = stockHhi > 0 ? Number((1 / stockHhi).toFixed(2)) : 0;
+  const diversificationRatingFa = sectors.length >= 5 && stockHhi < 0.14 ? "\u0628\u0627\u0644\u0627 (\u0645\u062A\u0648\u0627\u0632\u0646 \u0648 \u0645\u062A\u0646\u0648\u0639)" : sectors.length >= 3 && stockHhi < 0.25 ? "\u0645\u062A\u0648\u0633\u0637 \u062A\u0627 \u062E\u0648\u0628" : "\u0645\u062D\u062F\u0648\u062F (\u0646\u06CC\u0627\u0632\u0645\u0646\u062F \u0628\u0648\u062F\u062C\u0647 \u06CC\u0627 \u0646\u0645\u0627\u062F \u0628\u06CC\u0634\u062A\u0631)";
+  positions.sort((a, b) => b.estimated_cost_toman - a.estimated_cost_toman);
+  if (positions.length === 1) {
+    limitations.push("\u0628\u0647 \u062F\u0644\u06CC\u0644 \u0628\u0648\u062F\u062C\u0647 \u06CC\u0627 \u0642\u06CC\u0645\u062A \u0633\u0647\u0645\u200C\u0647\u0627\u060C \u062A\u0646\u0647\u0627 \u06CC\u06A9 \u0645\u0648\u0642\u0639\u06CC\u062A \u062E\u0631\u06CC\u062F \u0627\u06CC\u062C\u0627\u062F \u0634\u062F\u061B \u062A\u0646\u0648\u0639\u200C\u0628\u062E\u0634\u06CC \u06A9\u0627\u0645\u0644 \u062D\u0627\u0635\u0644 \u0646\u0634\u062F\u0647 \u0627\u0633\u062A.");
+  }
+  if (input.latestScores.some((s) => s.closure_affected)) {
+    limitations.push("\u0628\u0631\u062E\u06CC \u067E\u0646\u062C\u0631\u0647\u200C\u0647\u0627\u06CC \u062F\u0627\u062F\u0647 \u0634\u0627\u0645\u0644 \u062A\u0639\u0637\u06CC\u0644\u06CC \u0637\u0648\u0644\u0627\u0646\u06CC \u0628\u0627\u0632\u0627\u0631 \u0647\u0633\u062A\u0646\u062F\u061B \u0627\u06CC\u0646 \u0641\u0648\u0627\u0635\u0644 \u0627\u0632 \u0645\u062D\u0627\u0633\u0628\u0647 \u0647\u0645\u0628\u0633\u062A\u06AF\u06CC \u0648 \u0646\u0648\u0633\u0627\u0646 \u062D\u0630\u0641 \u0634\u062F\u0647\u200C\u0627\u0646\u062F.");
+  }
+  return {
+    budget_toman: budgetToman,
+    budget_rial: budgetRial,
+    total_allocated_toman: totalAllocatedToman,
+    total_principal_toman: totalPrincipalToman,
+    total_estimated_fee_toman: totalFeeToman,
+    remaining_cash_toman: remainingCashToman,
+    cash_weight_pct: Number((remainingCashToman / budgetToman * 100).toFixed(2)),
+    allocated_weight_pct: Number((totalAllocatedToman / budgetToman * 100).toFixed(2)),
+    buy_fee_rate_pct: Number((buyFeeRate * 100).toFixed(4)),
+    min_order_toman: PORTFOLIO_RULES.minOrderToman,
+    selected_stock_count: positions.length,
+    represented_sector_count: sectors.length,
+    total_available_sector_count: allIndustries.size,
+    weighted_avg_score: weightedAvgScore,
+    weighted_avg_risk: weightedAvgRisk,
+    weighted_avg_confidence: weightedAvgConfidence,
+    sector_hhi: Number(sectorHhi.toFixed(3)),
+    stock_hhi: Number(stockHhi.toFixed(3)),
+    effective_sectors: effectiveSectors,
+    effective_stocks: effectiveStocks,
+    diversification_rating_fa: diversificationRatingFa,
+    market_regime_fa: marketRegimeFa,
+    sufficient_for_diversification: sectors.length >= 3 && positions.length >= 4,
+    limitations_fa: limitations,
+    data_timestamp: input.fetchedAt,
+    session_date: input.sessionDate,
+    method_version: SCORING_CONFIG.version,
+    config_hash: configHash,
+    positions,
+    sectors,
+    excluded_sectors: excludedSectors,
+    excluded_stocks: excludedStocks.slice(0, 20)
+  };
+}
+
 // server/store.ts
 import fs from "node:fs";
 import path from "node:path";
@@ -1851,7 +2446,7 @@ function isSafeHttpUrl(urlStr) {
     return false;
   }
 }
-function median2(values) {
+function median3(values) {
   if (values.length === 0) return 0;
   const s = [...values].sort((a, b) => a - b);
   const m = Math.floor(s.length / 2);
@@ -1930,7 +2525,7 @@ function buildMarketContext() {
         rets.push(endBar.adj_close / startBar.adj_close - 1);
       }
     }
-    return { ret: rets.length > 0 ? median2(rets) : null, startDate };
+    return { ret: rets.length > 0 ? median3(rets) : null, startDate };
   };
   const cpiSeriesAsOf = buildAsOfSeries(store.observations, "cpi_index", asOf);
   const cpiEndDate = cpiSeriesAsOf[cpiSeriesAsOf.length - 1]?.date ?? null;
@@ -2006,7 +2601,7 @@ function buildMarketContext() {
     const xsGold = [];
     const ysGold = [];
     for (const d of sortedDates) {
-      const indRet = median2(dailyByDate.get(d));
+      const indRet = median3(dailyByDate.get(d));
       const u = usdRetMap.get(d);
       if (u !== void 0) {
         xsUsd.push(indRet);
@@ -2024,8 +2619,8 @@ function buildMarketContext() {
       industry: ind,
       stock_count: members.length,
       eligible_count: eligible.length,
-      median_return_60_pct: rets60.length > 0 ? Number(median2(rets60).toFixed(2)) : null,
-      median_pe: pes.length > 0 ? Number(median2(pes).toFixed(2)) : null,
+      median_return_60_pct: rets60.length > 0 ? Number(median3(rets60).toFixed(2)) : null,
+      median_pe: pes.length > 0 ? Number(median3(pes).toFixed(2)) : null,
       total_value: totalIndVal,
       corr_usd_60: {
         n: corrUsd.n,
@@ -2653,6 +3248,42 @@ async function startServer() {
   });
   app.get("/api/quality/quarantine", (_req, res) => {
     res.json(envelope(store.quarantine));
+  });
+  app.post("/api/portfolio/build", requireBoursinoHeader, (req, res) => {
+    const bodySchema = z.object({
+      budget_toman: z.number({ message: "\u0645\u0628\u0644\u063A \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0628\u0627\u06CC\u062F \u0639\u062F\u062F \u0628\u0627\u0634\u062F." }).finite("\u0645\u0628\u0644\u063A \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.").positive("\u0645\u0628\u0644\u063A \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0628\u0627\u06CC\u062F \u0628\u0632\u0631\u06AF\u200C\u062A\u0631 \u0627\u0632 \u0635\u0641\u0631 \u0628\u0627\u0634\u062F.").max(1e14, "\u0645\u0628\u0644\u063A \u0648\u0627\u0631\u062F\u0634\u062F\u0647 \u062E\u0627\u0631\u062C \u0627\u0632 \u0645\u062D\u062F\u0648\u062F\u0647 \u0645\u062C\u0627\u0632 \u0627\u0633\u062A.")
+    });
+    const parsed = bodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(
+        res,
+        422,
+        "INVALID_BUDGET",
+        parsed.error.issues[0]?.message || "\u0645\u0628\u0644\u063A \u0633\u0631\u0645\u0627\u06CC\u0647\u200C\u06AF\u0630\u0627\u0631\u06CC \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A."
+      );
+      return;
+    }
+    const ordinary = store.instruments.filter((i) => !i.is_reference);
+    let advancers = 0;
+    let decliners = 0;
+    for (const ins of ordinary) {
+      const snap = store.snapshotsByIns.get(ins.ins_code);
+      if (!snap || snap.is_halted || snap.trades === 0 || snap.yesterday <= 0) continue;
+      if (snap.close > snap.yesterday) advancers++;
+      else if (snap.close < snap.yesterday) decliners++;
+    }
+    const result = buildBalancedPortfolio({
+      budgetToman: parsed.data.budget_toman,
+      instruments: store.instruments,
+      barsByIns: store.barsByIns,
+      snapshotsByIns: store.snapshotsByIns,
+      latestScores: store.latestScores,
+      sessionDate: store.sessionDate,
+      fetchedAt: store.fetchedAt,
+      advancers,
+      decliners
+    });
+    res.json(envelope(result));
   });
   app.use((err, _req, res, _next) => {
     console.error("[boursino-server-error]", err.message);
