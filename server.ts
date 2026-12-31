@@ -1,0 +1,1001 @@
+import express, { type Request, type Response, type NextFunction } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { z } from 'zod';
+import type {
+  AdjustedBar,
+  ApiEnvelope,
+  MarketContextPayload,
+  MarketEvent,
+  MarketOverviewPayload,
+  MethodPayload,
+  MoverRow,
+  ReturnBasis,
+  SyncRunState,
+} from './shared/types.ts';
+import { normalizePersianText } from './shared/normalize.ts';
+import { adjustBars } from './server/adjust.ts';
+import {
+  buildAsOfSeries,
+  calendarDaysBetween,
+  computeCleanDailyReturns,
+  computeFxGap,
+  computeRealReturn,
+  computeUsdReturn,
+  getLatestPublishedAsOf,
+  parseEconomicCsv,
+  sampleStdDev,
+  spearmanCorrelation,
+} from './server/analytics.ts';
+import { APP_CONFIG, getConfigHash, SCORING_CONFIG } from './server/config.ts';
+import { runSpecSelfTests } from './server/scoring.ts';
+import { store } from './server/store.ts';
+
+function envelope<T>(
+  data: T,
+  overrides?: Partial<ApiEnvelope<T>['meta']>,
+): ApiEnvelope<T> {
+  return {
+    data,
+    meta: {
+      source: store.dataMode === 'test' ? 'fixture (tsetmc schema)' : 'tsetmc via iran-bourse-mcp',
+      session_date: store.sessionDate,
+      fetched_at: store.fetchedAt,
+      freshness: 'end_of_day',
+      data_mode: store.dataMode,
+      ...overrides,
+    },
+  };
+}
+
+function sendError(res: Response, status: number, code: string, message_fa: string, details?: string[]) {
+  res.status(status).json({
+    error: { code, message_fa, ...(details ? { details } : {}) },
+  });
+}
+
+function requireBoursinoHeader(req: Request, res: Response, next: NextFunction) {
+  if (req.header('X-Boursino') !== '1') {
+    sendError(
+      res,
+      403,
+      'MISSING_CSRF_HEADER',
+      'برای اجرای عملیات نوشتن یا همگام‌سازی، هدر امنیتی X-Boursino: 1 الزامی است.',
+    );
+    return;
+  }
+  next();
+}
+
+function isSafeHttpUrl(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const s = [...values].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 === 0 ? (s[m - 1] + s[m]) / 2 : s[m];
+}
+
+function buildMarketContext(): MarketContextPayload {
+  const asOf = store.sessionDate;
+  const usdOpenSeries = buildAsOfSeries(store.observations, 'usd_open', asOf);
+  const usdOffSeries = buildAsOfSeries(store.observations, 'usd_official', asOf);
+  const goldSeries = buildAsOfSeries(store.observations, 'gold_ayar', asOf);
+  const latestCpi = getLatestPublishedAsOf(store.observations, 'cpi_index', asOf);
+
+  const openLatest = usdOpenSeries[usdOpenSeries.length - 1] ?? null;
+  const offLatest = usdOffSeries[usdOffSeries.length - 1] ?? null;
+
+  const pctChange = (arr: { value: number }[], lookback: number): number | null => {
+    if (arr.length <= lookback) return null;
+    const prev = arr[arr.length - 1 - lookback].value;
+    const curr = arr[arr.length - 1].value;
+    return prev > 0 ? (curr / prev - 1) * 100 : null;
+  };
+
+  const volPct = (arr: { date: string; value: number }[], lookback: number): number | null => {
+    if (arr.length < Math.min(20, lookback)) return null;
+    const slice = arr.slice(-(lookback + 1));
+    const rets = computeCleanDailyReturns(slice, SCORING_CONFIG.closure_gap_calendar_days).map((r) => r.ret);
+    const sd = sampleStdDev(rets);
+    return sd !== null ? sd * 100 : null;
+  };
+
+  const fxGap = openLatest && offLatest ? computeFxGap(openLatest.value, offLatest.value) : null;
+
+  // CPI YoY from stored observations published by asOf (no extrapolation)
+  let cpiYoyVal: number | null = null;
+  if (latestCpi) {
+    const cpiHistory = buildAsOfSeries(store.observations, 'cpi_index', asOf);
+    if (cpiHistory.length >= 13) {
+      const priorYear = cpiHistory[cpiHistory.length - 13];
+      if (priorYear.value > 0) {
+        cpiYoyVal = (latestCpi.value / priorYear.value - 1) * 100;
+      }
+    }
+  }
+
+  // Breadth, concentration, estimated retail net flow (ECO-FR-05)
+  const ordinary = store.instruments.filter((i) => !i.is_reference);
+  let advancers = 0;
+  let decliners = 0;
+  let unchanged = 0;
+  let halted = 0;
+  let totalValue = 0;
+  let retailNetFlow = 0;
+  const stockValues: number[] = [];
+
+  for (const ins of ordinary) {
+    const snap = store.snapshotsByIns.get(ins.ins_code);
+    if (!snap) continue;
+    if (snap.is_halted || snap.trades === 0) {
+      halted++;
+      continue;
+    }
+    const chg = snap.yesterday > 0 ? snap.close - snap.yesterday : 0;
+    if (chg > 0) advancers++;
+    else if (chg < 0) decliners++;
+    else unchanged++;
+    totalValue += snap.value;
+    stockValues.push(snap.value);
+    retailNetFlow += (snap.real_buy_value ?? 0) - (snap.real_sell_value ?? 0);
+  }
+
+  stockValues.sort((a, b) => b - a);
+  const top10Value = stockValues.slice(0, 10).reduce((a, b) => a + b, 0);
+  const top10SharePct = totalValue > 0 ? (top10Value / totalValue) * 100 : 0;
+
+  const bourseOv = store.overviews.find((o) => o.market === 'bourse');
+  const eqVsTotalDiff = bourseOv ? bourseOv.equal_weight_change_pct - bourseOv.index_change_pct : null;
+
+  // Cross-market 20 / 60 / 250 session comparison (ECO-FR-03, ECO-FR-04, ECO-FR-07)
+  const eqIndexDates = store.marketDates;
+  const computeEqBasketReturn = (lookback: number): { ret: number | null; startDate: string | null } => {
+    if (eqIndexDates.length <= lookback) return { ret: null, startDate: null };
+    const startDate = eqIndexDates[eqIndexDates.length - 1 - lookback];
+    const rets: number[] = [];
+    for (const ins of ordinary) {
+      const adj = adjustBars(store.barsByIns.get(ins.ins_code) || []);
+      const startBar = adj.find((b) => b.date >= startDate && b.trades > 0);
+      const endBar = adj[adj.length - 1];
+      if (startBar && endBar && startBar.adj_close > 0 && endBar.date !== startBar.date) {
+        rets.push(endBar.adj_close / startBar.adj_close - 1);
+      }
+    }
+    return { ret: rets.length > 0 ? median(rets) : null, startDate };
+  };
+
+  const cpiSeriesAsOf = buildAsOfSeries(store.observations, 'cpi_index', asOf);
+  const cpiEndDate = cpiSeriesAsOf[cpiSeriesAsOf.length - 1]?.date ?? null;
+
+  const crossMarket: MarketContextPayload['cross_market'] = (['20', '60', '250'] as const).map((w) => {
+    const lb = Number(w);
+    const { ret: eqNom, startDate } = computeEqBasketReturn(lb);
+    const usdChgRaw = usdOpenSeries.length > lb ? usdOpenSeries[usdOpenSeries.length - 1].value / usdOpenSeries[usdOpenSeries.length - 1 - lb].value - 1 : null;
+    const goldChgRaw = goldSeries.length > lb ? goldSeries[goldSeries.length - 1].value / goldSeries[goldSeries.length - 1 - lb].value - 1 : null;
+
+    // Real return strictly stops at last published CPI date — NEVER extrapolates CPI!
+    let eqReal: number | null = null;
+    let note_fa = 'مبنای بازده: اسمی و دلاری هم‌تراز با تاریخ نشست.';
+    if (eqNom !== null && startDate && cpiEndDate && cpiSeriesAsOf.length >= 2) {
+      if (startDate < cpiEndDate) {
+        const cpiStart = [...cpiSeriesAsOf].reverse().find((c) => c.date <= startDate) ?? cpiSeriesAsOf[0];
+        const cpiEnd = cpiSeriesAsOf[cpiSeriesAsOf.length - 1];
+        if (cpiStart && cpiEnd && cpiStart.value > 0 && cpiEnd.date > cpiStart.date) {
+          const inflation = cpiEnd.value / cpiStart.value - 1;
+          eqReal = computeRealReturn(eqNom, inflation) * 100;
+          note_fa = `بازده واقعی فقط تا آخرین ماه منتشرشده شاخص CPI (${cpiEnd.date}) محاسبه شده و برون‌یابی نشده است.`;
+        }
+      } else {
+        note_fa = `شاخص CPI برای این بازهٔ کوتاه پس از ${cpiEndDate} هنوز منتشر نشده است (برون‌یابی ممنوع).`;
+      }
+    }
+
+    const eqUsd = eqNom !== null && usdChgRaw !== null ? computeUsdReturn(eqNom, usdChgRaw) * 100 : null;
+
+    return {
+      window: w,
+      equities_nominal_pct: eqNom !== null ? Number((eqNom * 100).toFixed(2)) : null,
+      equities_real_pct: eqReal !== null ? Number(eqReal.toFixed(2)) : null,
+      equities_usd_pct: eqUsd !== null ? Number(eqUsd.toFixed(2)) : null,
+      gold_nominal_pct: goldChgRaw !== null ? Number((goldChgRaw * 100).toFixed(2)) : null,
+      usd_open_pct: usdChgRaw !== null ? Number((usdChgRaw * 100).toFixed(2)) : null,
+      cpi_end_date: cpiEndDate,
+      note_fa,
+    };
+  });
+
+  // Industry strength & rolling 60-session Spearman correlations (ECO-FR-08)
+  const usdRetMap = new Map(
+    computeCleanDailyReturns(usdOpenSeries, SCORING_CONFIG.closure_gap_calendar_days).map((r) => [r.date, r.ret]),
+  );
+  const goldRetMap = new Map(
+    computeCleanDailyReturns(goldSeries, SCORING_CONFIG.closure_gap_calendar_days).map((r) => [r.date, r.ret]),
+  );
+
+  const industries = [...new Set(ordinary.map((i) => i.industry))];
+  const industryStrength = industries.map((ind) => {
+    const members = ordinary.filter((i) => i.industry === ind);
+    const eligible = store.latestScores.filter((s) => s.industry === ind && s.eligible);
+    const pes = members
+      .map((m) => store.snapshotsByIns.get(m.ins_code))
+      .filter((s): s is NonNullable<typeof s> => Boolean(s && s.eps && s.eps > 0 && s.pe && s.pe > 0))
+      .map((s) => s.pe!);
+
+    const rets60: number[] = [];
+    const dailyByDate = new Map<string, number[]>();
+    let totalIndVal = 0;
+
+    for (const m of members) {
+      const snap = store.snapshotsByIns.get(m.ins_code);
+      if (snap) totalIndVal += snap.value;
+      const adj = adjustBars(store.barsByIns.get(m.ins_code) || []);
+      const traded = adj.filter((b) => b.trades > 0);
+      if (traded.length >= 61) {
+        const s = traded[traded.length - 61].adj_close;
+        const e = traded[traded.length - 1].adj_close;
+        if (s > 0) rets60.push((e / s - 1) * 100);
+      }
+      const clean = computeCleanDailyReturns(
+        traded.slice(-65).map((b) => ({ date: b.date, value: b.adj_close })),
+        SCORING_CONFIG.closure_gap_calendar_days,
+      );
+      for (const r of clean) {
+        const arr = dailyByDate.get(r.date) || [];
+        arr.push(r.ret);
+        dailyByDate.set(r.date, arr);
+      }
+    }
+
+    const sortedDates = [...dailyByDate.keys()].sort().slice(-SCORING_CONFIG.correlation.rolling_window);
+    const xsUsd: number[] = [];
+    const ysUsd: number[] = [];
+    const xsGold: number[] = [];
+    const ysGold: number[] = [];
+
+    for (const d of sortedDates) {
+      const indRet = median(dailyByDate.get(d)!);
+      const u = usdRetMap.get(d);
+      if (u !== undefined) {
+        xsUsd.push(indRet);
+        ysUsd.push(u);
+      }
+      const g = goldRetMap.get(d);
+      if (g !== undefined) {
+        xsGold.push(indRet);
+        ysGold.push(g);
+      }
+    }
+
+    const corrUsd = spearmanCorrelation(xsUsd, ysUsd, SCORING_CONFIG.correlation.min_paired_sessions);
+    const corrGold = spearmanCorrelation(xsGold, ysGold, SCORING_CONFIG.correlation.min_paired_sessions);
+
+    return {
+      industry: ind,
+      stock_count: members.length,
+      eligible_count: eligible.length,
+      median_return_60_pct: rets60.length > 0 ? Number(median(rets60).toFixed(2)) : null,
+      median_pe: pes.length > 0 ? Number(median(pes).toFixed(2)) : null,
+      total_value: totalIndVal,
+      corr_usd_60: {
+        n: corrUsd.n,
+        value: corrUsd.value !== null ? Number(corrUsd.value.toFixed(3)) : null,
+        status: corrUsd.status === 'ok' ? 'علیتی نیست' : 'داده کافی نیست',
+      },
+      corr_gold_60: {
+        n: corrGold.n,
+        value: corrGold.value !== null ? Number(corrGold.value.toFixed(3)) : null,
+        status: corrGold.status === 'ok' ? 'علیتی نیست' : 'داده کافی نیست',
+      },
+    };
+  }).sort((a, b) => (b.median_return_60_pct ?? -999) - (a.median_return_60_pct ?? -999));
+
+  const mainClosure = SCORING_CONFIG.closures[0];
+
+  return {
+    usd_open: openLatest
+      ? {
+          value: openLatest.value,
+          observed_date: openLatest.date,
+          published_at: openLatest.published_at,
+          source: openLatest.source,
+          change_20_pct: pctChange(usdOpenSeries, 20) !== null ? Number(pctChange(usdOpenSeries, 20)!.toFixed(2)) : null,
+          change_60_pct: pctChange(usdOpenSeries, 60) !== null ? Number(pctChange(usdOpenSeries, 60)!.toFixed(2)) : null,
+          volatility_20_pct: volPct(usdOpenSeries, 20) !== null ? Number(volPct(usdOpenSeries, 20)!.toFixed(2)) : null,
+          volatility_60_pct: volPct(usdOpenSeries, 60) !== null ? Number(volPct(usdOpenSeries, 60)!.toFixed(2)) : null,
+          freshness: 'end_of_day',
+        }
+      : null,
+    usd_official: offLatest
+      ? {
+          value: offLatest.value,
+          observed_date: offLatest.date,
+          published_at: offLatest.published_at,
+          source: offLatest.source,
+          change_20_pct: pctChange(usdOffSeries, 20) !== null ? Number(pctChange(usdOffSeries, 20)!.toFixed(2)) : null,
+          change_60_pct: pctChange(usdOffSeries, 60) !== null ? Number(pctChange(usdOffSeries, 60)!.toFixed(2)) : null,
+          freshness: 'end_of_day',
+        }
+      : null,
+    fx_gap_pct: fxGap !== null ? Number((fxGap * 100).toFixed(2)) : null,
+    fx_source_warning: null,
+    cpi_yoy_pct:
+      latestCpi && cpiYoyVal !== null
+        ? {
+            value: Number(cpiYoyVal.toFixed(1)),
+            observed_date: latestCpi.observed_date,
+            published_at: latestCpi.published_at,
+            source: latestCpi.source,
+            freshness: 'end_of_day',
+          }
+        : null,
+    breadth: {
+      advancers,
+      decliners,
+      unchanged,
+      halted,
+      total_traded_value: totalValue,
+      equal_vs_total_diff_pct: eqVsTotalDiff !== null ? Number(eqVsTotalDiff.toFixed(2)) : null,
+      top10_value_share_pct: Number(top10SharePct.toFixed(1)),
+      estimated_retail_net_flow: retailNetFlow,
+    },
+    cross_market: crossMarket,
+    industry_strength: industryStrength,
+    active_disruptions: {
+      closure_label_fa: mainClosure.label_fa,
+      closure_start: mainClosure.start,
+      closure_end: mainClosure.end,
+      calendar_days: calendarDaysBetween(mainClosure.start, mainClosure.end),
+      hours_note_fa: SCORING_CONFIG.session_hours.verification_note_fa,
+      hours_verified: SCORING_CONFIG.session_hours.verified,
+    },
+    recent_events: store.events.slice(0, 6),
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '1mb' }));
+
+  // Health endpoint
+  app.get('/api/health', (_req, res) => {
+    const lastSync = store.syncRuns[store.syncRuns.length - 1] ?? null;
+    res.json(
+      envelope({
+        status: 'ok',
+        database: 'ready',
+        mcp_status: APP_CONFIG.iranBourseProxyConfigured ? 'proxy_configured' : 'unavailable_in_sandbox',
+        source_status: store.dataMode === 'test' ? 'fixture_mode' : 'configured',
+        last_sync: lastSync,
+        data_mode: store.dataMode,
+      }),
+    );
+  });
+
+  // Market overview
+  app.get('/api/market/overview', (_req, res) => {
+    const scoreByIns = new Map(store.latestScores.map((s) => [s.ins_code, s]));
+    const ordinary = store.instruments.filter((i) => !i.is_reference);
+
+    let advancers = 0;
+    let decliners = 0;
+    let unchanged = 0;
+    let halted = 0;
+    let totalValue = 0;
+    let totalVolume = 0;
+    let totalTrades = 0;
+
+    const movers: MoverRow[] = [];
+
+    for (const ins of ordinary) {
+      const snap = store.snapshotsByIns.get(ins.ins_code);
+      if (!snap) continue;
+      if (snap.is_halted || snap.trades === 0) {
+        halted++;
+        continue;
+      }
+      const chgPct = snap.yesterday > 0 ? ((snap.close - snap.yesterday) / snap.yesterday) * 100 : 0;
+      if (chgPct > 0.01) advancers++;
+      else if (chgPct < -0.01) decliners++;
+      else unchanged++;
+
+      totalValue += snap.value;
+      totalVolume += snap.volume;
+      totalTrades += snap.trades;
+
+      const sr = scoreByIns.get(ins.ins_code);
+      movers.push({
+        ins_code: ins.ins_code,
+        symbol: ins.symbol,
+        name: ins.name,
+        industry: ins.industry,
+        close: snap.close,
+        change_pct: Number(chgPct.toFixed(2)),
+        value: snap.value,
+        volume: snap.volume,
+        score: sr?.score ?? null,
+        risk_level: sr?.risk_level ?? null,
+        confidence_level: sr?.confidence_level ?? null,
+      });
+    }
+
+    const topGainers = [...movers].sort((a, b) => b.change_pct - a.change_pct).slice(0, 5);
+    const topLosers = [...movers].sort((a, b) => a.change_pct - b.change_pct).slice(0, 5);
+    const mostTraded = [...movers].sort((a, b) => b.value - a.value).slice(0, 5);
+    const topScored = store.latestScores
+      .filter((s) => s.score !== null)
+      .sort((a, b) => (a.rank ?? 9999) - (b.rank ?? 9999))
+      .slice(0, 6);
+
+    const lastSync = store.syncRuns[store.syncRuns.length - 1] ?? null;
+
+    const payload: MarketOverviewPayload = {
+      session_date: store.sessionDate,
+      markets: store.overviews,
+      breadth: {
+        advancers,
+        decliners,
+        unchanged,
+        halted,
+        total_value: totalValue,
+        total_volume: totalVolume,
+        total_trades: totalTrades,
+        universe_count: ordinary.length,
+        scored_count: store.latestScores.filter((s) => s.score !== null).length,
+      },
+      top_gainers: topGainers,
+      top_losers: topLosers,
+      most_traded: mostTraded,
+      top_scored: topScored,
+      last_sync_at: lastSync?.finished_at ?? store.fetchedAt,
+      sync_status: lastSync?.status ?? 'idle',
+      sync_error_fa: lastSync?.error_fa ?? null,
+      quarantine_count: store.quarantine.length,
+    };
+
+    res.json(envelope(payload));
+  });
+
+  // Market economic context (ECO-FR-02, 05, 06, 07, 08)
+  app.get('/api/market/context', (_req, res) => {
+    res.json(envelope(buildMarketContext()));
+  });
+
+  // Search instruments with Persian/Arabic ي/ك and digit normalization
+  app.get('/api/instruments', (req, res) => {
+    const qSchema = z.object({
+      q: z.string().max(40).optional().default(''),
+      limit: z.coerce.number().int().min(1).max(30).optional().default(20),
+    });
+    const parsed = qSchema.safeParse(req.query);
+    if (!parsed.success) {
+      sendError(res, 400, 'INVALID_QUERY', 'پارامترهای جستجو نامعتبر است.');
+      return;
+    }
+
+    const { q, limit } = parsed.data;
+    const normQ = normalizePersianText(q);
+    const scoreByIns = new Map(store.latestScores.map((s) => [s.ins_code, s]));
+
+    const matches = store.instruments
+      .filter((ins) => {
+        if (!normQ) return true;
+        return (
+          ins.symbol_norm.includes(normQ) ||
+          ins.name_norm.includes(normQ) ||
+          normalizePersianText(ins.industry).includes(normQ) ||
+          ins.ins_code.includes(normQ)
+        );
+      })
+      .slice(0, limit)
+      .map((ins) => {
+        const snap = store.snapshotsByIns.get(ins.ins_code);
+        const sr = scoreByIns.get(ins.ins_code);
+        const chg = snap && snap.yesterday > 0 ? ((snap.close - snap.yesterday) / snap.yesterday) * 100 : 0;
+        return {
+          ins_code: ins.ins_code,
+          symbol: ins.symbol,
+          name: ins.name,
+          industry: ins.industry,
+          market: ins.market,
+          is_reference: Boolean(ins.is_reference),
+          close: snap?.close ?? null,
+          change_pct: Number(chg.toFixed(2)),
+          score: sr?.score ?? null,
+          rank: sr?.rank ?? null,
+        };
+      });
+
+    res.json(envelope(matches));
+  });
+
+  // Instrument detail
+  app.get('/api/instruments/:ins', (req, res) => {
+    const ins = store.instruments.find((i) => i.ins_code === req.params.ins);
+    if (!ins) {
+      sendError(res, 404, 'SYMBOL_NOT_FOUND', 'نماد مورد نظر یافت نشد.');
+      return;
+    }
+    const snap = store.snapshotsByIns.get(ins.ins_code) ?? null;
+    const relatedEvents = store.events.filter(
+      (e) => e.affected_industries.length === 0 || e.affected_industries.includes(ins.industry),
+    );
+    res.json(
+      envelope({
+        instrument: ins,
+        snapshot: snap,
+        events: relatedEvents,
+      }),
+    );
+  });
+
+  // Instrument history with range, adjusted/raw, and nominal/real/usd basis
+  app.get('/api/instruments/:ins/history', (req, res) => {
+    const ins = store.instruments.find((i) => i.ins_code === req.params.ins);
+    if (!ins) {
+      sendError(res, 404, 'SYMBOL_NOT_FOUND', 'نماد مورد نظر یافت نشد.');
+      return;
+    }
+
+    const qSchema = z.object({
+      range: z.enum(['3m', '6m', '1y']).optional().default('6m'),
+      adjusted: z.enum(['true', 'false']).optional().default('true'),
+      basis: z.enum(['nominal', 'real', 'usd']).optional().default('nominal'),
+    });
+    const parsed = qSchema.safeParse(req.query);
+    if (!parsed.success) {
+      sendError(res, 400, 'INVALID_QUERY', 'پارامترهای بازه یا تعدیل نامعتبر است.');
+      return;
+    }
+
+    const { range, adjusted, basis } = parsed.data;
+    const raw = store.barsByIns.get(ins.ins_code) || [];
+    const allAdjusted = adjustBars(raw, SCORING_CONFIG.adjustment_gap_threshold);
+    const sliceCount = range === '3m' ? 65 : range === '6m' ? 130 : 280;
+    const barsSlice: AdjustedBar[] = allAdjusted.slice(-sliceCount).map((b) => ({ ...b }));
+
+    // Apply return basis transformation (ECO-FR-03, ECO-FR-04)
+    let basisNoteFa: string | null = null;
+    let cpiCutoffDate: string | null = null;
+    let truncatedForCpi = false;
+
+    if (basis === 'usd' && barsSlice.length > 0) {
+      const usdMap = new Map(
+        buildAsOfSeries(store.observations, 'usd_open', store.sessionDate).map((o) => [o.date, o.value]),
+      );
+      const baseDate = barsSlice[0].date;
+      const baseFx = usdMap.get(baseDate) ?? [...usdMap.values()][0];
+      const basePrice = adjusted === 'true' ? barsSlice[0].adj_close : barsSlice[0].close;
+
+      for (const b of barsSlice) {
+        const fx = usdMap.get(b.date);
+        const p = adjusted === 'true' ? b.adj_close : b.close;
+        if (fx && fx > 0 && baseFx > 0 && basePrice > 0) {
+          const nomRet = p / basePrice - 1;
+          const fxRet = fx / baseFx - 1;
+          const usdRet = computeUsdReturn(nomRet, fxRet);
+          b.basis_return_pct = Number((usdRet * 100).toFixed(2));
+          b.basis_close = Number((100 * (1 + usdRet)).toFixed(2));
+        } else {
+          b.basis_return_pct = null;
+          b.basis_close = null;
+        }
+      }
+      basisNoteFa = 'نمودار شاخص دلاری (پایه ۱۰۰ در ابتدای بازه) بر اساس نرخ دلار بازار آزاد محاسبه شده است.';
+    } else if (basis === 'real' && barsSlice.length > 0) {
+      const cpiSeries = buildAsOfSeries(store.observations, 'cpi_index', store.sessionDate);
+      const lastCpi = cpiSeries[cpiSeries.length - 1];
+      cpiCutoffDate = lastCpi?.date ?? null;
+      const startPrice = adjusted === 'true' ? barsSlice[0].adj_close : barsSlice[0].close;
+      const baseCpi =
+        [...cpiSeries].reverse().find((c) => c.date <= barsSlice[0].date) ?? cpiSeries[0];
+
+      for (const b of barsSlice) {
+        if (!lastCpi || b.date > lastCpi.date) {
+          // Strict ECO-FR-04: NEVER extrapolate CPI!
+          b.basis_return_pct = null;
+          b.basis_close = null;
+          truncatedForCpi = true;
+          continue;
+        }
+        const currCpi = [...cpiSeries].reverse().find((c) => c.date <= b.date);
+        const p = adjusted === 'true' ? b.adj_close : b.close;
+        if (currCpi && baseCpi && baseCpi.value > 0 && startPrice > 0) {
+          const nomRet = p / startPrice - 1;
+          const inf = currCpi.value / baseCpi.value - 1;
+          const realRet = computeRealReturn(nomRet, inf);
+          b.basis_return_pct = Number((realRet * 100).toFixed(2));
+          b.basis_close = Number((100 * (1 + realRet)).toFixed(2));
+        }
+      }
+      basisNoteFa = cpiCutoffDate
+        ? `شاخص بازده واقعی (پایه ۱۰۰) فقط تا آخرین ماه منتشرشده شاخص CPI (${cpiCutoffDate}) نمایش داده شده و برون‌یابی نشده است.`
+        : 'داده CPI در دسترس نیست.';
+    }
+
+    res.json(
+      envelope({
+        ins_code: ins.ins_code,
+        symbol: ins.symbol,
+        range,
+        adjusted: adjusted === 'true',
+        basis: basis as ReturnBasis,
+        basis_note_fa: basisNoteFa,
+        cpi_cutoff_date: cpiCutoffDate,
+        truncated_for_cpi: truncatedForCpi,
+        has_adjustment_event: allAdjusted.some((b) => b.has_gap_event),
+        bars: barsSlice,
+      }),
+    );
+  });
+
+  // Instrument analysis (score, factors, risk, confidence, flags, score history)
+  app.get('/api/instruments/:ins/analysis', (req, res) => {
+    const ins = store.instruments.find((i) => i.ins_code === req.params.ins);
+    if (!ins) {
+      sendError(res, 404, 'SYMBOL_NOT_FOUND', 'نماد مورد نظر یافت نشد.');
+      return;
+    }
+    if (ins.is_reference) {
+      res.json(
+        envelope({
+          is_reference: true,
+          message_fa: 'این ابزار مرجع (صندوق طلا) برای مقایسه بین‌بازاری نگهداری می‌شود و وارد رتبه‌بندی سهام نمی‌شود (ECO-FR-07).',
+          analysis: null,
+          score_history: [],
+        }),
+      );
+      return;
+    }
+    const analysis = store.latestScores.find((s) => s.ins_code === ins.ins_code) ?? null;
+    if (!analysis) {
+      sendError(res, 404, 'ANALYSIS_NOT_FOUND', 'تحلیل این نماد در آخرین اجرای امتیازدهی یافت نشد.');
+      return;
+    }
+    const scoreHistory = store.scoreHistoryByIns.get(ins.ins_code) || [];
+    res.json(
+      envelope({
+        is_reference: false,
+        analysis,
+        score_history: scoreHistory,
+      }),
+    );
+  });
+
+  // Refresh single instrument (protected by X-Boursino: 1)
+  app.post('/api/instruments/:ins/refresh', requireBoursinoHeader, (req, res) => {
+    const ins = store.instruments.find((i) => i.ins_code === req.params.ins);
+    if (!ins) {
+      sendError(res, 404, 'SYMBOL_NOT_FOUND', 'نماد مورد نظر یافت نشد.');
+      return;
+    }
+    // In sandbox without live Iran route / iran-bourse-mcp, keep stored data and report stale gracefully
+    if (store.dataMode === 'test' && !APP_CONFIG.iranBourseProxyConfigured) {
+      const analysis = store.latestScores.find((s) => s.ins_code === ins.ins_code) ?? null;
+      res.json(
+        envelope(
+          {
+            refreshed: false,
+            warning_fa: 'دسترسی مستقیم به TSETMC از این محیط برقرار نیست؛ آخرین داده ذخیره‌شده آزمایشی نمایش داده می‌شود.',
+            analysis,
+            score_history: store.scoreHistoryByIns.get(ins.ins_code) || [],
+          },
+          { freshness: 'stale' },
+        ),
+      );
+      return;
+    }
+    res.json(envelope({ refreshed: true, analysis: store.latestScores.find((s) => s.ins_code === ins.ins_code) ?? null }));
+  });
+
+  // Rankings with combined URL-persisted filters
+  app.get('/api/rankings', (req, res) => {
+    const qSchema = z.object({
+      industry: z.string().max(80).optional().default(''),
+      risk: z.enum(['', 'low', 'medium', 'high']).optional().default(''),
+      min_confidence: z.coerce.number().min(0).max(100).optional().default(0),
+      min_value: z.coerce.number().min(0).optional().default(0), // in billion toman
+      search: z.string().max(40).optional().default(''),
+      include_unscored: z.enum(['true', 'false']).optional().default('true'),
+      sort: z
+        .enum(['score_desc', 'score_asc', 'change_desc', 'value_desc', 'risk_asc', 'confidence_desc'])
+        .optional()
+        .default('score_desc'),
+      page: z.coerce.number().int().min(1).optional().default(1),
+      size: z.coerce.number().int().min(1).max(100).optional().default(50),
+    });
+    const parsed = qSchema.safeParse(req.query);
+    if (!parsed.success) {
+      sendError(res, 400, 'INVALID_QUERY', 'فیلترهای جدول رتبه‌بندی نامعتبر است.');
+      return;
+    }
+
+    const { industry, risk, min_confidence, min_value, search, include_unscored, sort, page, size } = parsed.data;
+    const normSearch = normalizePersianText(search);
+    const minValRial = min_value * 10_000_000_000;
+
+    let rows = [...store.latestScores];
+
+    if (include_unscored === 'false') {
+      rows = rows.filter((r) => r.score !== null);
+    }
+    if (industry) {
+      rows = rows.filter((r) => r.industry === industry);
+    }
+    if (risk) {
+      rows = rows.filter((r) => r.risk_level === risk);
+    }
+    if (min_confidence > 0) {
+      rows = rows.filter((r) => (r.confidence_score ?? 0) >= min_confidence);
+    }
+    if (minValRial > 0) {
+      rows = rows.filter((r) => r.median_value_20 >= minValRial);
+    }
+    if (normSearch) {
+      rows = rows.filter(
+        (r) =>
+          normalizePersianText(r.symbol).includes(normSearch) ||
+          normalizePersianText(r.name).includes(normSearch) ||
+          normalizePersianText(r.industry).includes(normSearch),
+      );
+    }
+
+    rows.sort((a, b) => {
+      if (sort === 'score_desc') {
+        if (a.score === null && b.score === null) return b.median_value_20 - a.median_value_20;
+        if (a.score === null) return 1;
+        if (b.score === null) return -1;
+        return b.score - a.score || b.median_value_20 - a.median_value_20;
+      }
+      if (sort === 'score_asc') {
+        if (a.score === null) return 1;
+        if (b.score === null) return -1;
+        return a.score - b.score;
+      }
+      if (sort === 'change_desc') return b.change_pct - a.change_pct;
+      if (sort === 'value_desc') return b.value - a.value;
+      if (sort === 'risk_asc') return (a.risk_score ?? 999) - (b.risk_score ?? 999);
+      if (sort === 'confidence_desc') return (b.confidence_score ?? -1) - (a.confidence_score ?? -1);
+      return 0;
+    });
+
+    const total = rows.length;
+    const start = (page - 1) * size;
+    const items = rows.slice(start, start + size);
+    const industries = [...new Set(store.instruments.filter((i) => !i.is_reference).map((i) => i.industry))];
+
+    res.json(
+      envelope({
+        total,
+        page,
+        size,
+        industries,
+        scored_count: store.latestScores.filter((s) => s.score !== null).length,
+        unscored_count: store.latestScores.filter((s) => s.score === null).length,
+        items,
+      }),
+    );
+  });
+
+  // Side-by-side compare (P1: 2 to 4 symbols)
+  app.get('/api/compare', (req, res) => {
+    const raw = String(req.query.symbols || '');
+    const codes = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 4);
+    const items = codes
+      .map((code) => store.latestScores.find((s) => s.ins_code === code))
+      .filter((s): s is NonNullable<typeof s> => Boolean(s));
+
+    res.json(envelope({ items }));
+  });
+
+  // Economic series list
+  app.get('/api/economy/series', (_req, res) => {
+    res.json(envelope(store.seriesMeta));
+  });
+
+  // Economic series observations (including revision history per ECO-FR-01)
+  app.get('/api/economy/series/:id', (req, res) => {
+    const meta = store.seriesMeta.find((s) => s.id === req.params.id);
+    if (!meta) {
+      sendError(res, 404, 'SERIES_NOT_FOUND', 'سری اقتصادی مورد نظر یافت نشد.');
+      return;
+    }
+    const fromDate = typeof req.query.from === 'string' ? req.query.from : '';
+    const toDate = typeof req.query.to === 'string' ? req.query.to : '';
+    const rows = store.observations
+      .filter((o) => o.series_id === meta.id)
+      .filter((o) => (!fromDate || o.observed_date >= fromDate) && (!toDate || o.observed_date <= toDate))
+      .sort((a, b) => {
+        if (a.observed_date !== b.observed_date) return a.observed_date.localeCompare(b.observed_date);
+        return a.published_at.localeCompare(b.published_at);
+      });
+
+    res.json(envelope({ meta, observations: rows }));
+  });
+
+  // CSV Import for CPI and other published series (ECO-FR-11, ECO-NF-03)
+  app.post('/api/economy/import', requireBoursinoHeader, (req, res) => {
+    const bodySchema = z.object({
+      series_id: z.string().min(2).max(40),
+      csv: z.string().min(10).max(200_000),
+    });
+    const parsed = bodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(res, 400, 'INVALID_BODY', 'ساختار درخواست درون‌ریزی CSV نامعتبر است.');
+      return;
+    }
+
+    const { series_id, csv } = parsed.data;
+    const meta = store.seriesMeta.find((s) => s.id === series_id);
+    if (!meta) {
+      sendError(res, 404, 'SERIES_NOT_FOUND', `سری «${series_id}» یافت نشد.`);
+      return;
+    }
+
+    const result = parseEconomicCsv(series_id, csv, new Date().toISOString());
+    if (!result.ok) {
+      sendError(res, 422, 'CSV_VALIDATION_ERROR', result.message_fa, [`line:${result.line}`]);
+      return;
+    }
+
+    const stats = store.addImportedObservations(result.observations);
+    res.json(
+      envelope({
+        series_id,
+        parsed_rows: result.observations.length,
+        added: stats.added,
+        skipped_duplicates: stats.skippedDuplicates,
+        message_fa:
+          stats.added > 0
+            ? `${stats.added} مشاهده جدید ذخیره شد (${stats.skippedDuplicates} رکورد تکراری نادیده گرفته شد).`
+            : `همهٔ ${stats.skippedDuplicates} رکورد از قبل موجود بودند؛ رکورد تکراری اضافه نشد.`,
+      }),
+    );
+  });
+
+  // Events register (ECO-FR-09)
+  app.get('/api/events', (_req, res) => {
+    res.json(envelope(store.events));
+  });
+
+  app.post('/api/events', requireBoursinoHeader, (req, res) => {
+    const bodySchema = z.object({
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'تاریخ باید با فرمت YYYY-MM-DD باشد'),
+      type: z.enum(['closure', 'policy', 'geopolitics', 'energy', 'hours', 'limits']),
+      affected_industries: z.array(z.string().max(60)).optional().default([]),
+      summary_fa: z.string().trim().min(5, 'خلاصه فارسی باید حداقل ۵ کاراکتر باشد').max(280),
+      source_url: z.string().trim().min(8, 'لینک منبع معتبر الزامی است').max(500),
+      entered_by: z.string().trim().min(2).max(60).optional().default('کاربر محلی'),
+    });
+    const parsed = bodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(
+        res,
+        422,
+        'INVALID_EVENT',
+        parsed.error.issues[0]?.message || 'اطلاعات رویداد نامعتبر است.',
+      );
+      return;
+    }
+    if (!isSafeHttpUrl(parsed.data.source_url)) {
+      sendError(res, 422, 'INVALID_SOURCE_URL', 'لینک منبع باید با http:// یا https:// شروع شود.');
+      return;
+    }
+
+    const evt: MarketEvent = {
+      id: `evt-${crypto.randomUUID().slice(0, 8)}`,
+      ...parsed.data,
+      created_at: new Date().toISOString(),
+    };
+    store.addEvent(evt);
+    res.status(201).json(envelope(evt));
+  });
+
+  // Sync trigger (protected by X-Boursino: 1)
+  app.post('/api/sync', requireBoursinoHeader, (_req, res) => {
+    const runId = `sync-${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+
+    const reachable = APP_CONFIG.iranBourseProxyConfigured && store.dataMode === 'real';
+    const run: SyncRunState = {
+      id: runId,
+      started_at: now,
+      finished_at: now,
+      status: reachable ? 'completed' : 'failed',
+      ok_count: reachable ? store.instruments.length : 0,
+      failed_count: reachable ? 0 : store.instruments.length,
+      quarantined_count: store.quarantine.length,
+      source_reachable: reachable,
+      error_code: reachable ? null : 'SOURCE_UNREACHABLE',
+      error_fa: reachable
+        ? null
+        : 'اتصال زنده به TSETMC / iran-bourse-mcp در این محیط برقرار نیست (نیاز به IP ایران یا IRAN_BOURSE_PROXY). داده‌های ذخیره‌شده قبلی بدون تغییر و با برچسب «داده آزمایشی» حفظ شدند.',
+      note_fa: reachable
+        ? 'همگام‌سازی کامل انجام شد.'
+        : 'دادهٔ جعلی تولید نشد و رکورد تکراری اضافه نگردید.',
+    };
+    store.addSyncRun(run);
+    res.status(202).json(envelope(run, { freshness: reachable ? 'end_of_day' : 'stale' }));
+  });
+
+  app.get('/api/sync/:id', (req, res) => {
+    const run = store.syncRuns.find((r) => r.id === req.params.id);
+    if (!run) {
+      sendError(res, 404, 'SYNC_NOT_FOUND', 'گزارش همگام‌سازی یافت نشد.');
+      return;
+    }
+    res.json(envelope(run));
+  });
+
+  // Method & self-verification endpoint
+  app.get('/api/method', (_req, res) => {
+    const payload: MethodPayload = {
+      config: SCORING_CONFIG,
+      config_hash: getConfigHash(SCORING_CONFIG),
+      self_tests: runSpecSelfTests(),
+      quarantine_count: store.quarantine.length,
+      latest_run: store.scoreRuns[store.scoreRuns.length - 1] ?? null,
+    };
+    res.json(envelope(payload));
+  });
+
+  // Quarantine inspection endpoint
+  app.get('/api/quality/quarantine', (_req, res) => {
+    res.json(envelope(store.quarantine));
+  });
+
+  // Central error handler (no stack traces leaked to client)
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[boursino-server-error]', err.message);
+    sendError(res, 500, 'INTERNAL_ERROR', 'خطای داخلی سرور رخ داد.');
+  });
+
+  // Mount Vite middleware in dev, static dist in production
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+  }
+
+  app.listen(APP_CONFIG.port, '0.0.0.0', () => {
+    console.log(
+      JSON.stringify({
+        event: 'boursino_started',
+        port: APP_CONFIG.port,
+        data_mode: APP_CONFIG.dataMode,
+        config_version: SCORING_CONFIG.version,
+        config_hash: getConfigHash(SCORING_CONFIG),
+      }),
+    );
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

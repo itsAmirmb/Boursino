@@ -1,0 +1,413 @@
+export type DataMode = 'real' | 'test';
+export type Freshness = 'intraday' | 'end_of_day' | 'stale' | 'unavailable';
+export type MarketCode = 'bourse' | 'fara';
+export type RiskLevel = 'low' | 'medium' | 'high';
+export type ConfidenceLevel = 'high' | 'medium' | 'low';
+export type ReturnBasis = 'nominal' | 'real' | 'usd';
+
+export interface ResponseMeta {
+  source: string;
+  session_date: string | null;
+  fetched_at: string;
+  freshness: Freshness;
+  data_mode: DataMode;
+  partial_data?: boolean;
+}
+
+export interface ApiEnvelope<T> {
+  data: T;
+  meta: ResponseMeta;
+}
+
+export interface ApiErrorBody {
+  error: {
+    code: string;
+    message_fa: string;
+    details?: string[];
+  };
+}
+
+export interface Instrument {
+  ins_code: string; // Always string: TSETMC ins_code exceeds JS MAX_SAFE_INTEGER
+  symbol: string;
+  symbol_norm: string;
+  name: string;
+  name_norm: string;
+  industry: string;
+  market: MarketCode;
+  is_reference?: boolean; // Gold funds / coin certificates — excluded from rankings
+  updated_at: string;
+}
+
+export interface DailyBar {
+  ins_code: string;
+  date: string; // ISO YYYY-MM-DD
+  jdate: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  last: number;
+  volume: number;
+  value: number; // integer rial
+  trades: number;
+  change_pct: number;
+  fetched_at?: string;
+}
+
+export interface AdjustedBar extends DailyBar {
+  adj_factor: number;
+  adj_open: number;
+  adj_high: number;
+  adj_low: number;
+  adj_close: number;
+  adj_last: number;
+  sma20: number | null;
+  sma50: number | null;
+  rsi14: number | null;
+  has_gap_event: boolean;
+  basis_close?: number | null;
+  basis_return_pct?: number | null;
+  basis_note_fa?: string | null;
+}
+
+export interface Snapshot {
+  ins_code: string;
+  session_date: string;
+  last: number;
+  close: number;
+  yesterday: number;
+  open: number;
+  high: number;
+  low: number;
+  volume: number;
+  value: number;
+  trades: number;
+  pe: number | null;
+  eps: number | null;
+  market_cap: number; // rial
+  real_buy_value?: number; // rial (estimated intraday/eod)
+  real_sell_value?: number; // rial
+  legal_buy_value?: number;
+  legal_sell_value?: number;
+  probable_buy_queue: boolean;
+  probable_sell_queue: boolean;
+  high_limit: number;
+  low_limit: number;
+  is_halted: boolean;
+  fetched_at: string;
+}
+
+export interface MarketOverviewRecord {
+  market: MarketCode;
+  session_date: string;
+  index: number;
+  index_change_pct: number;
+  equal_weight_index: number;
+  equal_weight_change_pct: number;
+  value: number; // rial
+  volume: number;
+  trades: number;
+  market_state: string;
+  fetched_at: string;
+}
+
+export type FactorKey = 'trend' | 'momentum' | 'industry' | 'money' | 'valuation';
+
+export interface FactorResult {
+  key: FactorKey;
+  label_fa: string;
+  weight: number;
+  raw_value: number | null;
+  raw_display_fa: string;
+  percentile: number | null;
+  contribution: number | null; // w * (p - 50) / sumW
+  available: boolean;
+  explanation_fa: string;
+}
+
+export interface AnalysisFlag {
+  code: string;
+  severity: 'info' | 'warning' | 'danger';
+  label_fa: string;
+  detail_fa: string;
+}
+
+export interface ScoreResult {
+  ins_code: string;
+  symbol: string;
+  name: string;
+  industry: string;
+  market: MarketCode;
+  session_date: string;
+  score: number | null;
+  rank: number | null;
+  total_scored: number;
+  eligible: boolean;
+  not_scored_reason: string | null;
+  available_weight: number;
+  total_weight: number;
+  factors: FactorResult[];
+  pros: FactorResult[];
+  cons: FactorResult[];
+  risk_score: number | null;
+  risk_level: RiskLevel | null;
+  risk_components: {
+    volatility_60_pct: number | null;
+    max_drawdown_120_pct: number | null;
+    illiquidity_pct: number | null;
+  };
+  confidence_score: number | null;
+  confidence_level: ConfidenceLevel | null;
+  confidence_components: {
+    history_ratio: number;
+    traded_60_ratio: number;
+    weight_ratio: number;
+  };
+  flags: AnalysisFlag[];
+  median_value_20: number;
+  traded_sessions: number;
+  traded_last_60: number;
+  closure_affected: boolean;
+  has_adjustment_in_window: boolean;
+  method_version: string;
+  config_hash: string;
+  close: number;
+  change_pct: number;
+  value: number;
+  volume: number;
+  pe: number | null;
+  eps: number | null;
+}
+
+export interface ScoreRunSummary {
+  id: string;
+  session_date: string;
+  created_at: string;
+  config_version: string;
+  config_hash: string;
+  universe_size: number;
+  scored_count: number;
+}
+
+export interface StockScoreHistoryPoint {
+  session_date: string;
+  score: number;
+  rank: number;
+  risk_score: number;
+  confidence_score: number;
+}
+
+export interface QuarantineRecord {
+  id: string;
+  run_id: string;
+  ins_code: string;
+  date: string;
+  reason: string;
+  raw_json: string;
+}
+
+export interface EconomicSeriesMeta {
+  id: string;
+  title_fa: string;
+  group: 'currency' | 'inflation' | 'gold' | 'market';
+  unit: string;
+  frequency: 'daily' | 'monthly';
+  source: string;
+  source_url?: string;
+  description_fa: string;
+  latest_observed_date: string | null;
+  latest_published_at: string | null;
+  latest_value: number | null;
+  freshness: Freshness;
+  revision_count: number;
+}
+
+export interface EconomicObservation {
+  series_id: string;
+  observed_date: string; // YYYY-MM-DD (for monthly CPI, first or last day of month)
+  published_at: string; // YYYY-MM-DD when the value became publicly known
+  fetched_at: string;
+  value: number;
+  source: string;
+  revision_note?: string;
+}
+
+export interface MarketEvent {
+  id: string;
+  date: string; // YYYY-MM-DD
+  type: 'closure' | 'policy' | 'geopolitics' | 'energy' | 'hours' | 'limits';
+  affected_industries: string[]; // empty means market-wide
+  summary_fa: string;
+  source_url: string;
+  entered_by: string;
+  created_at: string;
+}
+
+export interface MarketContextPayload {
+  usd_open: {
+    value: number;
+    observed_date: string;
+    published_at: string;
+    source: string;
+    change_20_pct: number | null;
+    change_60_pct: number | null;
+    volatility_20_pct: number | null;
+    volatility_60_pct: number | null;
+    freshness: Freshness;
+  } | null;
+  usd_official: {
+    value: number;
+    observed_date: string;
+    published_at: string;
+    source: string;
+    change_20_pct: number | null;
+    change_60_pct: number | null;
+    freshness: Freshness;
+  } | null;
+  fx_gap_pct: number | null;
+  fx_source_warning: string | null;
+  cpi_yoy_pct: {
+    value: number;
+    observed_date: string;
+    published_at: string;
+    source: string;
+    freshness: Freshness;
+  } | null;
+  breadth: {
+    advancers: number;
+    decliners: number;
+    unchanged: number;
+    halted: number;
+    total_traded_value: number;
+    equal_vs_total_diff_pct: number | null;
+    top10_value_share_pct: number;
+    estimated_retail_net_flow: number; // rial, labelled as estimated
+  };
+  cross_market: {
+    window: '20' | '60' | '250';
+    equities_nominal_pct: number | null;
+    equities_real_pct: number | null;
+    equities_usd_pct: number | null;
+    gold_nominal_pct: number | null;
+    usd_open_pct: number | null;
+    cpi_end_date: string | null;
+    note_fa: string;
+  }[];
+  industry_strength: {
+    industry: string;
+    stock_count: number;
+    eligible_count: number;
+    median_return_60_pct: number | null;
+    median_pe: number | null;
+    total_value: number;
+    corr_usd_60: { n: number; value: number | null; status: string };
+    corr_gold_60: { n: number; value: number | null; status: string };
+  }[];
+  active_disruptions: {
+    closure_label_fa: string;
+    closure_start: string;
+    closure_end: string;
+    calendar_days: number;
+    hours_note_fa: string;
+    hours_verified: boolean;
+  };
+  recent_events: MarketEvent[];
+}
+
+export interface MoverRow {
+  ins_code: string;
+  symbol: string;
+  name: string;
+  industry: string;
+  close: number;
+  change_pct: number;
+  value: number;
+  volume: number;
+  score: number | null;
+  risk_level: RiskLevel | null;
+  confidence_level: ConfidenceLevel | null;
+}
+
+export interface MarketOverviewPayload {
+  session_date: string;
+  markets: MarketOverviewRecord[];
+  breadth: {
+    advancers: number;
+    decliners: number;
+    unchanged: number;
+    halted: number;
+    total_value: number;
+    total_volume: number;
+    total_trades: number;
+    universe_count: number;
+    scored_count: number;
+  };
+  top_gainers: MoverRow[];
+  top_losers: MoverRow[];
+  most_traded: MoverRow[];
+  top_scored: ScoreResult[];
+  last_sync_at: string | null;
+  sync_status: 'idle' | 'running' | 'completed' | 'failed';
+  sync_error_fa: string | null;
+  quarantine_count: number;
+}
+
+export interface ScoringConfig {
+  version: string;
+  weights: Record<FactorKey, number>;
+  min_available_weight: number;
+  min_traded_sessions: number;
+  recent_trade_lookback: number;
+  min_median_value_20: number; // rial
+  min_industry_peers: number;
+  adjustment_gap_threshold: number;
+  closure_gap_calendar_days: number;
+  rsi_overbought: number;
+  rsi_oversold: number;
+  thin_value_threshold: number; // rial
+  session_hours: {
+    start: string;
+    end: string;
+    days_fa: string;
+    verified: boolean;
+    verification_note_fa: string;
+  };
+  closures: {
+    id: string;
+    start: string;
+    end: string;
+    label_fa: string;
+  }[];
+  correlation: {
+    rolling_window: number;
+    min_paired_sessions: number;
+  };
+}
+
+export interface SyncRunState {
+  id: string;
+  started_at: string;
+  finished_at: string | null;
+  status: 'running' | 'completed' | 'failed';
+  ok_count: number;
+  failed_count: number;
+  quarantined_count: number;
+  source_reachable: boolean;
+  error_code: string | null;
+  error_fa: string | null;
+  note_fa: string;
+}
+
+export interface MethodPayload {
+  config: ScoringConfig;
+  config_hash: string;
+  self_tests: {
+    name: string;
+    expected: string;
+    actual: string;
+    passed: boolean;
+  }[];
+  quarantine_count: number;
+  latest_run: ScoreRunSummary | null;
+}
