@@ -70,10 +70,13 @@ export default function App() {
     setSyncNotice(null);
     try {
       const res = await api.triggerSync();
+      if (res.meta?.data_mode) {
+        setDataMode(res.meta.data_mode);
+      }
       if (res.data.error_fa) {
         setSyncNotice(res.data.error_fa);
       } else {
-        setSyncNotice('همگام‌سازی داده با موفقیت انجام شد.');
+        setSyncNotice(res.data.note_fa || 'همگام‌سازی زنده از TSETMC با موفقیت انجام شد.');
       }
     } catch (e) {
       setSyncNotice(e instanceof Error ? e.message : 'خطا در اجرای همگام‌سازی');
@@ -180,6 +183,18 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 py-6 sm:py-8">
+        {syncNotice && pathname !== '/' && (
+          <div className="mb-5 rounded-lg border border-[var(--warn-border)] bg-[var(--warn-bg)] px-4 py-3 text-xs text-[var(--warn-text)] flex items-start justify-between gap-3">
+            <span>{syncNotice}</span>
+            <button
+              type="button"
+              onClick={() => setSyncNotice(null)}
+              className="underline whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              بستن
+            </button>
+          </div>
+        )}
         {pathname === '/' && (
           <OverviewPage onNavigate={navigate} onSync={handleSync} syncNotice={syncNotice} />
         )}

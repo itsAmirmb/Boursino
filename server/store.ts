@@ -26,14 +26,14 @@ interface PersistedOverlay {
 }
 
 export class BoursinoStore {
-  readonly dataMode = APP_CONFIG.dataMode;
-  readonly sessionDate: string;
-  readonly fetchedAt: string;
-  readonly marketDates: string[];
+  dataMode: 'real' | 'test' = APP_CONFIG.dataMode;
+  sessionDate: string;
+  fetchedAt: string;
+  marketDates: string[];
   readonly instruments: Instrument[];
   readonly barsByIns: Map<string, DailyBar[]>;
   readonly snapshotsByIns: Map<string, Snapshot>;
-  readonly overviews: MarketOverviewRecord[];
+  overviews: MarketOverviewRecord[];
   readonly seriesMeta: EconomicSeriesMeta[];
   observations: EconomicObservation[];
   events: MarketEvent[];
@@ -177,6 +177,56 @@ export class BoursinoStore {
     const idx = this.syncRuns.findIndex((r) => r.id === run.id);
     if (idx >= 0) this.syncRuns[idx] = run;
     else this.syncRuns.push(run);
+    this.saveOverlay();
+  }
+
+  public applyLiveInstrumentBars(
+    insCode: string,
+    acceptedBars: DailyBar[],
+    quarantined: QuarantineRecord[],
+  ): void {
+    if (quarantined.length > 0) {
+      this.quarantine.push(...quarantined);
+    }
+    if (acceptedBars.length === 0) return;
+
+    this.barsByIns.set(insCode, acceptedBars);
+    const latest = acceptedBars[acceptedBars.length - 1];
+    const prev = acceptedBars[acceptedBars.length - 2] || latest;
+    const existing = this.snapshotsByIns.get(insCode);
+    if (existing) {
+      this.snapshotsByIns.set(insCode, {
+        ...existing,
+        session_date: latest.date,
+        open: latest.open,
+        high: latest.high,
+        low: latest.low,
+        close: latest.close,
+        last: latest.last,
+        yesterday: prev.close,
+        volume: latest.volume,
+        value: latest.value,
+        trades: latest.trades,
+        is_halted: latest.trades === 0,
+        fetched_at: new Date().toISOString(),
+      });
+    }
+    for (const b of acceptedBars) {
+      if (!this.marketDates.includes(b.date)) {
+        this.marketDates.push(b.date);
+      }
+    }
+    this.marketDates.sort();
+  }
+
+  public applyLiveOverviews(overviews: MarketOverviewRecord[]): void {
+    if (overviews.length === 0) return;
+    this.overviews = overviews;
+    const bourse = overviews.find((o) => o.market === 'bourse') || overviews[0];
+    this.sessionDate = bourse.session_date;
+    this.fetchedAt = new Date().toISOString();
+    this.dataMode = 'real';
+    this.recomputeHistoricalAndCurrentScores();
     this.saveOverlay();
   }
 

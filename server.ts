@@ -30,7 +30,9 @@ import {
 } from './server/analytics.ts';
 import { APP_CONFIG, getConfigHash, SCORING_CONFIG } from './server/config.ts';
 import { runSpecSelfTests } from './server/scoring.ts';
+import { filterAndQuarantineBars } from './server/quality.ts';
 import { store } from './server/store.ts';
+import { fetchLiveDailyHistory, fetchLiveMarketOverview, TsetmcFetchError } from './server/tsetmc.ts';
 
 function envelope<T>(
   data: T,
@@ -39,7 +41,7 @@ function envelope<T>(
   return {
     data,
     meta: {
-      source: store.dataMode === 'test' ? 'fixture (tsetmc schema)' : 'tsetmc via iran-bourse-mcp',
+      source: store.dataMode === 'test' ? 'fixture (tsetmc schema)' : 'tsetmc (cdn.tsetmc.com)',
       session_date: store.sessionDate,
       fetched_at: store.fetchedAt,
       freshness: 'end_of_day',
@@ -672,29 +674,45 @@ async function startServer() {
   });
 
   // Refresh single instrument (protected by X-Boursino: 1)
-  app.post('/api/instruments/:ins/refresh', requireBoursinoHeader, (req, res) => {
+  app.post('/api/instruments/:ins/refresh', requireBoursinoHeader, async (req, res) => {
     const ins = store.instruments.find((i) => i.ins_code === req.params.ins);
     if (!ins) {
       sendError(res, 404, 'SYMBOL_NOT_FOUND', 'نماد مورد نظر یافت نشد.');
       return;
     }
-    // In sandbox without live Iran route / iran-bourse-mcp, keep stored data and report stale gracefully
-    if (store.dataMode === 'test' && !APP_CONFIG.iranBourseProxyConfigured) {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    try {
+      const rawBars = await fetchLiveDailyHistory(ins.ins_code, 400);
+      if (rawBars.length === 0) {
+        throw new TsetmcFetchError('سابقه قیمتی جدیدی برای این نماد برگردانده نشد.', 'EMPTY_HISTORY');
+      }
+      const { accepted, quarantined } = filterAndQuarantineBars(rawBars, `refresh-${ins.ins_code}`, todayIso);
+      store.applyLiveInstrumentBars(ins.ins_code, accepted, quarantined);
+      store.recomputeHistoricalAndCurrentScores();
+      const analysis = store.latestScores.find((s) => s.ins_code === ins.ins_code) ?? null;
+      res.json(
+        envelope({
+          refreshed: true,
+          warning_fa: `داده‌های ${ins.symbol} (${accepted.length} نشست) مستقیماً از cdn.tsetmc.com به‌روزرسانی شد.`,
+          analysis,
+          score_history: store.scoreHistoryByIns.get(ins.ins_code) || [],
+        }),
+      );
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'خطای نامشخص شبکه';
       const analysis = store.latestScores.find((s) => s.ins_code === ins.ins_code) ?? null;
       res.json(
         envelope(
           {
             refreshed: false,
-            warning_fa: 'دسترسی مستقیم به TSETMC از این محیط برقرار نیست؛ آخرین داده ذخیره‌شده آزمایشی نمایش داده می‌شود.',
+            warning_fa: `دریافت زنده از TSETMC ناموفق بود (${detail}). نکته: اگر در پیش‌نمایش ابری هستید، سرور در خارج از ایران اجرا می‌شود و تغییر اینترنت شما IP سرور را عوض نمی‌کند. برای دریافت مستقیم با اینترنت ایران، اپلیکیشن را روی سیستم خودتان با npm run dev اجرا کنید.`,
             analysis,
             score_history: store.scoreHistoryByIns.get(ins.ins_code) || [],
           },
           { freshness: 'stale' },
         ),
       );
-      return;
     }
-    res.json(envelope({ refreshed: true, analysis: store.latestScores.find((s) => s.ins_code === ins.ins_code) ?? null }));
   });
 
   // Rankings with combined URL-persisted filters
@@ -904,31 +922,92 @@ async function startServer() {
     res.status(201).json(envelope(evt));
   });
 
-  // Sync trigger (protected by X-Boursino: 1)
-  app.post('/api/sync', requireBoursinoHeader, (_req, res) => {
+  // Sync trigger (protected by X-Boursino: 1) — attempts real TSETMC fetch from the backend server
+  app.post('/api/sync', requireBoursinoHeader, async (_req, res) => {
     const runId = `sync-${crypto.randomUUID().slice(0, 8)}`;
-    const now = new Date().toISOString();
+    const startedAt = new Date().toISOString();
+    const todayIso = startedAt.slice(0, 10);
 
-    const reachable = APP_CONFIG.iranBourseProxyConfigured && store.dataMode === 'real';
-    const run: SyncRunState = {
-      id: runId,
-      started_at: now,
-      finished_at: now,
-      status: reachable ? 'completed' : 'failed',
-      ok_count: reachable ? store.instruments.length : 0,
-      failed_count: reachable ? 0 : store.instruments.length,
-      quarantined_count: store.quarantine.length,
-      source_reachable: reachable,
-      error_code: reachable ? null : 'SOURCE_UNREACHABLE',
-      error_fa: reachable
-        ? null
-        : 'اتصال زنده به TSETMC / iran-bourse-mcp در این محیط برقرار نیست (نیاز به IP ایران یا IRAN_BOURSE_PROXY). داده‌های ذخیره‌شده قبلی بدون تغییر و با برچسب «داده آزمایشی» حفظ شدند.',
-      note_fa: reachable
-        ? 'همگام‌سازی کامل انجام شد.'
-        : 'دادهٔ جعلی تولید نشد و رکورد تکراری اضافه نگردید.',
-    };
-    store.addSyncRun(run);
-    res.status(202).json(envelope(run, { freshness: reachable ? 'end_of_day' : 'stale' }));
+    try {
+      // 1) Probe live Bourse & Fara overviews first (fails fast if server IP is blocked outside Iran)
+      const [bourseOv, faraOv] = await Promise.all([
+        fetchLiveMarketOverview('bourse'),
+        fetchLiveMarketOverview('fara'),
+      ]);
+
+      // 2) Fetch daily history for tracked instruments with polite concurrency (3 at a time)
+      let okCount = 0;
+      let failedCount = 0;
+      let quarantinedNew = 0;
+      const list = store.instruments;
+
+      for (let i = 0; i < list.length; i += 3) {
+        const batch = list.slice(i, i + 3);
+        await Promise.all(
+          batch.map(async (ins) => {
+            try {
+              const rawBars = await fetchLiveDailyHistory(ins.ins_code, 400);
+              const { accepted, quarantined } = filterAndQuarantineBars(rawBars, runId, todayIso);
+              if (accepted.length > 0) {
+                store.applyLiveInstrumentBars(ins.ins_code, accepted, quarantined);
+                okCount++;
+                quarantinedNew += quarantined.length;
+              } else {
+                failedCount++;
+              }
+            } catch {
+              failedCount++;
+            }
+          }),
+        );
+      }
+
+      if (okCount === 0) {
+        throw new TsetmcFetchError(
+          'نمای بازار دریافت شد اما سابقه قیمتی نمادها در دسترس نبود.',
+          'PARTIAL_FAILURE',
+        );
+      }
+
+      store.applyLiveOverviews([bourseOv, faraOv]);
+
+      const run: SyncRunState = {
+        id: runId,
+        started_at: startedAt,
+        finished_at: new Date().toISOString(),
+        status: 'completed',
+        ok_count: okCount,
+        failed_count: failedCount,
+        quarantined_count: store.quarantine.length,
+        source_reachable: true,
+        error_code: null,
+        error_fa: null,
+        note_fa: `همگام‌سازی زنده از cdn.tsetmc.com انجام شد: ${okCount} نماد به‌روزرسانی شد، ${failedCount} نماد ناموفق، ${quarantinedNew} ردیف قرنطینه گردید.`,
+      };
+      store.addSyncRun(run);
+      res.status(200).json(envelope(run, { freshness: 'end_of_day', data_mode: 'real' }));
+    } catch (err) {
+      const code = err instanceof TsetmcFetchError ? err.code : 'SOURCE_UNREACHABLE';
+      const rawMsg = err instanceof Error ? err.message : 'خطای نامشخص شبکه';
+      const run: SyncRunState = {
+        id: runId,
+        started_at: startedAt,
+        finished_at: new Date().toISOString(),
+        status: 'failed',
+        ok_count: 0,
+        failed_count: store.instruments.length,
+        quarantined_count: store.quarantine.length,
+        source_reachable: false,
+        error_code: code,
+        error_fa:
+          `اتصال سرور به cdn.tsetmc.com ناموفق بود (${rawMsg}). ` +
+          'حتی اگر مرورگر شما با اینترنت ایران متصل باشد، سرور پیش‌نمایش ابری خارج از ایران قرار دارد. ' +
+          'برای دریافت مستقیم با IP ایران، پروژه را روی سیستم خودتان با npm run dev اجرا کنید. داده‌های قبلی بدون تغییر حفظ شدند.',
+        note_fa: 'دادهٔ جعلی تولید نشد و رکورد تکراری اضافه نگردید.',
+      };
+      store.addSyncRun(run);
+      res.status(202).json(envelope(run, { freshness: 'stale' }));
+    }
   });
 
   app.get('/api/sync/:id', (req, res) => {
