@@ -1,6 +1,9 @@
 import type {
   AdjustedBar,
   ApiEnvelope,
+  BacktestRunResult,
+  BacktestStrategyConfig,
+  BacktestSummaryRecord,
   EconomicObservation,
   EconomicSeriesMeta,
   Instrument,
@@ -48,17 +51,39 @@ export interface InstrumentSearchHit {
   rank: number | null;
 }
 
+export type HistoryRange = '1m' | '3m' | '6m' | '1y' | '5y' | 'all';
+
 export interface HistoryPayload {
   ins_code: string;
   symbol: string;
-  range: '3m' | '6m' | '1y';
+  range: HistoryRange;
   adjusted: boolean;
   basis: ReturnBasis;
   basis_note_fa: string | null;
   cpi_cutoff_date: string | null;
   truncated_for_cpi: boolean;
   has_adjustment_event: boolean;
+  available_sessions?: number;
+  earliest_date?: string | null;
+  latest_date?: string | null;
+  period_return_pct?: number | null;
+  max_price?: number | null;
+  min_price?: number | null;
+  avg_volume?: number | null;
+  total_volume?: number;
+  missing_history_note_fa?: string | null;
   bars: AdjustedBar[];
+}
+
+export interface BacktestListPayload {
+  runs: BacktestSummaryRecord[];
+  available_date_bounds: {
+    min_date: string | null;
+    recommended_min_construction_date: string | null;
+    max_date: string | null;
+    total_sessions: number;
+  };
+  defaults: Required<BacktestStrategyConfig>;
 }
 
 export interface RankingsPayload {
@@ -82,7 +107,7 @@ export const api = {
     requestJson<{ instrument: Instrument; snapshot: Snapshot | null; events: MarketEvent[] }>(
       `/api/instruments/${encodeURIComponent(ins)}`,
     ),
-  getHistory: (ins: string, range: '3m' | '6m' | '1y', adjusted: boolean, basis: ReturnBasis) =>
+  getHistory: (ins: string, range: HistoryRange, adjusted: boolean, basis: ReturnBasis) =>
     requestJson<HistoryPayload>(
       `/api/instruments/${encodeURIComponent(ins)}/history?range=${range}&adjusted=${adjusted}&basis=${basis}`,
     ),
@@ -146,5 +171,23 @@ export const api = {
       method: 'POST',
       headers: MUTATION_HEADERS,
       body: JSON.stringify({ budget_toman }),
+    }),
+  listBacktests: () => requestJson<BacktestListPayload>('/api/backtests'),
+  getBacktest: (id: string) => requestJson<BacktestRunResult>(`/api/backtests/${encodeURIComponent(id)}`),
+  runBacktest: (payload: {
+    initial_capital_toman: number;
+    construction_date: string;
+    evaluation_date: string;
+    strategy?: BacktestStrategyConfig;
+  }) =>
+    requestJson<BacktestRunResult>('/api/backtests/run', {
+      method: 'POST',
+      headers: MUTATION_HEADERS,
+      body: JSON.stringify(payload),
+    }),
+  deleteBacktest: (id: string) =>
+    requestJson<{ deleted: boolean; id: string }>(`/api/backtests/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: MUTATION_HEADERS,
     }),
 };

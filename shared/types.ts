@@ -502,3 +502,112 @@ export interface PortfolioBuildResult {
   excluded_stocks: PortfolioExcludedItem[];
 }
 
+export interface BacktestStrategyConfig {
+  buy_fee_rate_pct?: number; // default 0.3712
+  sell_fee_rate_pct?: number; // default 0.88
+  max_sector_weight_pct?: number; // default 35
+  max_stock_weight_pct?: number; // default 25
+  min_order_toman?: number; // default 500_000
+}
+
+export interface BacktestEquityPoint {
+  date: string;
+  portfolio_value_toman: number;
+  portfolio_return_pct: number;
+  equal_weight_value_toman: number;
+  equal_weight_return_pct: number;
+  market_index_value_toman: number;
+  market_index_return_pct: number;
+  cash_value_toman: number;
+  drawdown_pct: number; // negative or 0
+}
+
+export interface BacktestPositionResult {
+  ins_code: string;
+  symbol: string;
+  name: string;
+  industry: string;
+  purchase_date: string;
+  purchase_price_rial: number;
+  purchase_quantity: number;
+  initial_allocation_toman: number; // includes buy fee
+  principal_toman: number;
+  buy_fee_toman: number;
+  evaluation_date: string;
+  latest_price_rial: number;
+  current_value_toman: number; // gross mark-to-market using split-adjusted ratio
+  estimated_sell_fee_toman: number;
+  net_value_after_sell_fee_toman: number;
+  pnl_toman: number; // current_value - initial_allocation
+  return_pct: number;
+  has_corporate_action: boolean;
+  corporate_action_count: number;
+  historical_score: number;
+  sector_rank: number;
+}
+
+export interface BacktestRunResult {
+  id: string;
+  created_at: string;
+  initial_capital_toman: number;
+  construction_date: string;
+  actual_construction_date: string;
+  evaluation_date: string;
+  actual_evaluation_date: string;
+  trading_days_simulated: number;
+  config: Required<BacktestStrategyConfig>;
+  method_version: string;
+  config_hash: string;
+  data_mode: DataMode;
+
+  // Performance summary
+  final_portfolio_value_toman: number;
+  final_net_liquidation_toman: number;
+  total_pnl_toman: number;
+  total_return_pct: number;
+  total_buy_fees_toman: number;
+  estimated_sell_fees_toman: number;
+  remaining_cash_toman: number;
+
+  // Benchmark comparison
+  market_benchmark_return_pct: number;
+  market_benchmark_label_fa: string;
+  equal_weight_return_pct: number;
+  cash_return_pct: number;
+  excess_return_vs_market_pct: number;
+  excess_return_vs_equal_pct: number;
+
+  // Risk metrics
+  max_drawdown_pct: number;
+  volatility_annualized_pct: number | null;
+  sharpe_ratio: number | null;
+  sharpe_note_fa: string;
+  best_stock: { symbol: string; name: string; return_pct: number } | null;
+  worst_stock: { symbol: string; name: string; return_pct: number } | null;
+
+  // Integrity & transparency
+  point_in_time_pe_excluded: boolean;
+  limitations_fa: string[];
+  missing_datasets_fa: string[];
+
+  // Detailed records
+  portfolio_snapshot: PortfolioBuildResult;
+  positions: BacktestPositionResult[];
+  equity_curve: BacktestEquityPoint[];
+}
+
+export interface BacktestSummaryRecord {
+  id: string;
+  created_at: string;
+  initial_capital_toman: number;
+  construction_date: string;
+  evaluation_date: string;
+  total_return_pct: number;
+  market_benchmark_return_pct: number;
+  excess_return_vs_market_pct: number;
+  max_drawdown_pct: number;
+  position_count: number;
+  data_mode: DataMode;
+}
+
+

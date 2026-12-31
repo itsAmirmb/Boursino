@@ -32,6 +32,7 @@ import { APP_CONFIG, getConfigHash, SCORING_CONFIG } from './server/config.ts';
 import { runSpecSelfTests } from './server/scoring.ts';
 import { filterAndQuarantineBars } from './server/quality.ts';
 import { buildBalancedPortfolio } from './server/portfolio.ts';
+import { DEFAULT_BACKTEST_CONFIG, runBacktest } from './server/backtest.ts';
 import { store } from './server/store.ts';
 import { fetchLiveDailyHistory, fetchLiveMarketOverview, TsetmcFetchError } from './server/tsetmc.ts';
 
@@ -550,7 +551,7 @@ async function startServer() {
     }
 
     const qSchema = z.object({
-      range: z.enum(['3m', '6m', '1y']).optional().default('6m'),
+      range: z.enum(['1m', '3m', '6m', '1y', '5y', 'all']).optional().default('6m'),
       adjusted: z.enum(['true', 'false']).optional().default('true'),
       basis: z.enum(['nominal', 'real', 'usd']).optional().default('nominal'),
     });
@@ -563,8 +564,51 @@ async function startServer() {
     const { range, adjusted, basis } = parsed.data;
     const raw = store.barsByIns.get(ins.ins_code) || [];
     const allAdjusted = adjustBars(raw, SCORING_CONFIG.adjustment_gap_threshold);
-    const sliceCount = range === '3m' ? 65 : range === '6m' ? 130 : 280;
-    const barsSlice: AdjustedBar[] = allAdjusted.slice(-sliceCount).map((b) => ({ ...b }));
+    const sliceMap: Record<'1m' | '3m' | '6m' | '1y' | '5y' | 'all', number> = {
+      '1m': 22,
+      '3m': 65,
+      '6m': 130,
+      '1y': 260,
+      '5y': 1250,
+      all: allAdjusted.length,
+    };
+    const requestedSessions = sliceMap[range];
+    const barsSlice: AdjustedBar[] =
+      range === 'all'
+        ? allAdjusted.map((b) => ({ ...b }))
+        : allAdjusted.slice(-requestedSessions).map((b) => ({ ...b }));
+
+    const earliestDate = allAdjusted[0]?.date ?? null;
+    const latestDate = allAdjusted[allAdjusted.length - 1]?.date ?? null;
+    const availableSessions = allAdjusted.length;
+
+    let missingHistoryNoteFa: string | null = null;
+    if (availableSessions === 0) {
+      missingHistoryNoteFa = 'هیچ سابقه معاملاتی برای این نماد در پایگاه داده موجود نیست.';
+    } else if (range !== 'all' && availableSessions < requestedSessions) {
+      missingHistoryNoteFa = `برای بازه انتخابی (${range === '5y' ? '۵ سال' : range === '1y' ? '۱ سال' : range === '6m' ? '۶ ماه' : range === '3m' ? '۳ ماه' : '۱ ماه'})، فقط ${availableSessions} نشست معاملاتی واقعی/ذخیره‌شده از ${earliestDate} تا ${latestDate} موجود است؛ داده‌ای تولید یا شبیه‌سازی نشده است.`;
+    }
+
+    let periodReturnPct: number | null = null;
+    let maxPrice: number | null = null;
+    let minPrice: number | null = null;
+    let avgVolume: number | null = null;
+    let totalVolume = 0;
+
+    if (barsSlice.length > 0) {
+      const firstP = adjusted === 'true' ? barsSlice[0].adj_close : barsSlice[0].close;
+      const lastP =
+        adjusted === 'true'
+          ? barsSlice[barsSlice.length - 1].adj_close
+          : barsSlice[barsSlice.length - 1].close;
+      if (firstP > 0) {
+        periodReturnPct = Number((((lastP - firstP) / firstP) * 100).toFixed(2));
+      }
+      maxPrice = Math.max(...barsSlice.map((b) => (adjusted === 'true' ? b.adj_high : b.high)));
+      minPrice = Math.min(...barsSlice.map((b) => (adjusted === 'true' ? b.adj_low : b.low)));
+      totalVolume = barsSlice.reduce((a, b) => a + b.volume, 0);
+      avgVolume = Math.round(totalVolume / barsSlice.length);
+    }
 
     // Apply return basis transformation (ECO-FR-03, ECO-FR-04)
     let basisNoteFa: string | null = null;
@@ -636,6 +680,15 @@ async function startServer() {
         cpi_cutoff_date: cpiCutoffDate,
         truncated_for_cpi: truncatedForCpi,
         has_adjustment_event: allAdjusted.some((b) => b.has_gap_event),
+        available_sessions: availableSessions,
+        earliest_date: earliestDate,
+        latest_date: latestDate,
+        period_return_pct: periodReturnPct,
+        max_price: maxPrice,
+        min_price: minPrice,
+        avg_volume: avgVolume,
+        total_volume: totalVolume,
+        missing_history_note_fa: missingHistoryNoteFa,
         bars: barsSlice,
       }),
     );
@@ -1080,6 +1133,109 @@ async function startServer() {
     });
 
     res.json(envelope(result));
+  });
+
+  // Portfolio Builder Backtesting Engine endpoints
+  app.get('/api/backtests', (_req, res) => {
+    const dates = store.marketDates;
+    const minEligibleIdx = Math.min(Math.max(0, 125), Math.max(0, dates.length - 2));
+    const defaultConstruction = dates[minEligibleIdx] ?? dates[0] ?? null;
+    const defaultEvaluation = dates[dates.length - 1] ?? null;
+
+    res.json(
+      envelope({
+        runs: store.listBacktests(),
+        available_date_bounds: {
+          min_date: dates[0] ?? null,
+          recommended_min_construction_date: defaultConstruction,
+          max_date: defaultEvaluation,
+          total_sessions: dates.length,
+        },
+        defaults: DEFAULT_BACKTEST_CONFIG,
+      }),
+    );
+  });
+
+  app.get('/api/backtests/:id', (req, res) => {
+    const id = req.params.id;
+    if (!/^bt-[a-f0-9-]{4,24}$/i.test(id)) {
+      sendError(res, 400, 'INVALID_ID', 'شناسه بک‌تست نامعتبر است.');
+      return;
+    }
+    const found = store.getBacktest(id);
+    if (!found) {
+      sendError(res, 404, 'BACKTEST_NOT_FOUND', 'گزارش بک‌تست مورد نظر یافت نشد.');
+      return;
+    }
+    res.json(envelope(found));
+  });
+
+  app.post('/api/backtests/run', requireBoursinoHeader, (req, res) => {
+    const bodySchema = z.object({
+      initial_capital_toman: z
+        .number({ message: 'سرمایه اولیه باید عدد باشد.' })
+        .finite('سرمایه اولیه نامعتبر است.')
+        .min(500_000, 'سرمایه اولیه برای شبیه‌سازی باید حداقل ۵۰۰,۰۰۰ تومان باشد.')
+        .max(100_000_000_000_000, 'سرمایه اولیه خارج از محدوده مجاز است.'),
+      construction_date: z
+        .string({ message: 'تاریخ ساخت سبد الزامی است.' })
+        .regex(/^\d{4}-\d{2}-\d{2}$/, 'فرمت تاریخ ساخت سبد باید YYYY-MM-DD باشد.'),
+      evaluation_date: z
+        .string({ message: 'تاریخ ارزیابی الزامی است.' })
+        .regex(/^\d{4}-\d{2}-\d{2}$/, 'فرمت تاریخ ارزیابی باید YYYY-MM-DD باشد.'),
+      strategy: z
+        .object({
+          buy_fee_rate_pct: z.number().min(0).max(5).optional(),
+          sell_fee_rate_pct: z.number().min(0).max(5).optional(),
+          max_sector_weight_pct: z.number().min(15).max(100).optional(),
+          max_stock_weight_pct: z.number().min(10).max(100).optional(),
+          min_order_toman: z.number().min(100_000).max(100_000_000).optional(),
+        })
+        .optional(),
+    });
+
+    const parsed = bodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(
+        res,
+        422,
+        'INVALID_BACKTEST_PARAMS',
+        parsed.error.issues[0]?.message || 'پارامترهای بک‌تست نامعتبر است.',
+      );
+      return;
+    }
+
+    try {
+      const result = runBacktest(store.getHistoricalDataProvider(), {
+        initialCapitalToman: parsed.data.initial_capital_toman,
+        constructionDate: parsed.data.construction_date,
+        evaluationDate: parsed.data.evaluation_date,
+        strategy: parsed.data.strategy,
+      });
+      store.saveBacktest(result);
+      res.status(201).json(envelope(result));
+    } catch (e) {
+      sendError(
+        res,
+        422,
+        'BACKTEST_FAILED',
+        e instanceof Error ? e.message : 'اجرای شبیه‌سازی تاریخی ناموفق بود.',
+      );
+    }
+  });
+
+  app.delete('/api/backtests/:id', requireBoursinoHeader, (req, res) => {
+    const id = req.params.id;
+    if (!/^bt-[a-f0-9-]{4,24}$/i.test(id)) {
+      sendError(res, 400, 'INVALID_ID', 'شناسه بک‌تست نامعتبر است.');
+      return;
+    }
+    const deleted = store.deleteBacktest(id);
+    if (!deleted) {
+      sendError(res, 404, 'BACKTEST_NOT_FOUND', 'گزارش بک‌تست مورد نظر یافت نشد.');
+      return;
+    }
+    res.json(envelope({ deleted: true, id }));
   });
 
   // Central error handler (no stack traces leaked to client)

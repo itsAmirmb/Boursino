@@ -4,8 +4,10 @@ import type { DataMode } from '../shared/types.ts';
 import { OverviewPage } from './pages/OverviewPage.tsx';
 import { StocksPage } from './pages/StocksPage.tsx';
 import { StockDetailPage } from './pages/StockDetailPage.tsx';
+import { HistoricalPerformancePage } from './pages/HistoricalPerformancePage.tsx';
 import { EconomyPage } from './pages/EconomyPage.tsx';
 import { PortfolioPage } from './pages/PortfolioPage.tsx';
+import { BacktestPage } from './pages/BacktestPage.tsx';
 import { ComparePage } from './pages/ComparePage.tsx';
 import { MethodPage } from './pages/MethodPage.tsx';
 import { Moon, RefreshCw, Sun } from 'lucide-react';
@@ -14,6 +16,7 @@ const NAV_ITEMS = [
   { path: '/', label: 'نمای بازار' },
   { path: '/stocks', label: 'سهم‌ها' },
   { path: '/portfolio', label: 'سبدساز' },
+  { path: '/backtest', label: 'بک‌تست' },
   { path: '/economy', label: 'اقتصاد' },
   { path: '/compare', label: 'مقایسه' },
   { path: '/method', label: 'روش' },
@@ -92,7 +95,8 @@ export default function App() {
     return pathname === itemPath || pathname.startsWith(`${itemPath}/`);
   };
 
-  const stockMatch = pathname.match(/^\/stocks\/([^/]+)$/);
+  const stockHistoryMatch = pathname.match(/^\/stocks\/([^/]+)\/history$/);
+  const stockMatch = !stockHistoryMatch ? pathname.match(/^\/stocks\/([^/]+)$/) : null;
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -207,6 +211,13 @@ export default function App() {
             onToggleCompare={toggleCompare}
           />
         )}
+        {stockHistoryMatch && (
+          <HistoricalPerformancePage
+            insCode={decodeURIComponent(stockHistoryMatch[1])}
+            isDark={isDark}
+            onNavigate={navigate}
+          />
+        )}
         {stockMatch && (
           <StockDetailPage
             insCode={decodeURIComponent(stockMatch[1])}
@@ -218,6 +229,7 @@ export default function App() {
         )}
         {pathname === '/economy' && <EconomyPage />}
         {pathname === '/portfolio' && <PortfolioPage onNavigate={navigate} />}
+        {pathname === '/backtest' && <BacktestPage isDark={isDark} onNavigate={navigate} />}
         {pathname === '/compare' && (
           <ComparePage
             compareCodes={compareCodes}
@@ -228,9 +240,11 @@ export default function App() {
         {pathname === '/method' && <MethodPage />}
         {pathname !== '/' &&
           pathname !== '/stocks' &&
+          !stockHistoryMatch &&
           !stockMatch &&
           pathname !== '/economy' &&
           pathname !== '/portfolio' &&
+          pathname !== '/backtest' &&
           pathname !== '/compare' &&
           pathname !== '/method' && (
             <OverviewPage onNavigate={navigate} onSync={handleSync} syncNotice={syncNotice} />

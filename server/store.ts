@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  BacktestRunResult,
+  BacktestSummaryRecord,
   DailyBar,
   EconomicObservation,
   EconomicSeriesMeta,
@@ -15,6 +17,7 @@ import type {
   SyncRunState,
 } from '../shared/types.ts';
 import { APP_CONFIG, getConfigHash, SCORING_CONFIG } from './config.ts';
+import type { HistoricalDataProvider } from './backtest.ts';
 import { buildFixtureDataset } from './fixtures.ts';
 import { scoreUniverse } from './scoring.ts';
 
@@ -23,6 +26,7 @@ interface PersistedOverlay {
   customObservations: EconomicObservation[];
   quarantine: QuarantineRecord[];
   syncRuns: SyncRunState[];
+  backtests: BacktestRunResult[];
 }
 
 export class BoursinoStore {
@@ -42,6 +46,7 @@ export class BoursinoStore {
   latestScores: ScoreResult[] = [];
   scoreHistoryByIns = new Map<string, StockScoreHistoryPoint[]>();
   syncRuns: SyncRunState[] = [];
+  backtests: BacktestRunResult[] = [];
   private overlayPath: string;
 
   constructor() {
@@ -91,6 +96,9 @@ export class BoursinoStore {
       if (Array.isArray(raw.syncRuns)) {
         this.syncRuns = raw.syncRuns.slice(-20);
       }
+      if (Array.isArray(raw.backtests)) {
+        this.backtests = raw.backtests.slice(0, 25);
+      }
     } catch {
       // Ignore corrupt overlay file; keep clean fixture base
     }
@@ -108,6 +116,7 @@ export class BoursinoStore {
         customObservations: this.observations.filter((o) => !o.source.startsWith('fixture:')),
         quarantine: this.quarantine,
         syncRuns: this.syncRuns.slice(-20),
+        backtests: this.backtests.slice(0, 25),
       };
       fs.writeFileSync(this.overlayPath, JSON.stringify(overlay, null, 2), 'utf-8');
     } catch {
@@ -178,6 +187,51 @@ export class BoursinoStore {
     if (idx >= 0) this.syncRuns[idx] = run;
     else this.syncRuns.push(run);
     this.saveOverlay();
+  }
+
+  public getHistoricalDataProvider(): HistoricalDataProvider {
+    return {
+      getInstruments: () => this.instruments,
+      getBars: (insCode: string) => this.barsByIns.get(insCode) || [],
+      getMarketDates: () => this.marketDates,
+      getDataMode: () => this.dataMode,
+    };
+  }
+
+  public saveBacktest(run: BacktestRunResult): void {
+    this.backtests.unshift(run);
+    if (this.backtests.length > 25) {
+      this.backtests = this.backtests.slice(0, 25);
+    }
+    this.saveOverlay();
+  }
+
+  public listBacktests(): BacktestSummaryRecord[] {
+    return this.backtests.map((b) => ({
+      id: b.id,
+      created_at: b.created_at,
+      initial_capital_toman: b.initial_capital_toman,
+      construction_date: b.actual_construction_date,
+      evaluation_date: b.actual_evaluation_date,
+      total_return_pct: b.total_return_pct,
+      market_benchmark_return_pct: b.market_benchmark_return_pct,
+      excess_return_vs_market_pct: b.excess_return_vs_market_pct,
+      max_drawdown_pct: b.max_drawdown_pct,
+      position_count: b.positions.length,
+      data_mode: b.data_mode,
+    }));
+  }
+
+  public getBacktest(id: string): BacktestRunResult | undefined {
+    return this.backtests.find((b) => b.id === id);
+  }
+
+  public deleteBacktest(id: string): boolean {
+    const idx = this.backtests.findIndex((b) => b.id === id);
+    if (idx === -1) return false;
+    this.backtests.splice(idx, 1);
+    this.saveOverlay();
+    return true;
   }
 
   public applyLiveInstrumentBars(

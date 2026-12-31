@@ -24,7 +24,7 @@ import {
 import { PriceChart } from '../components/PriceChart.tsx';
 import { ScoreHistoryChart } from '../components/ScoreHistoryChart.tsx';
 import { ChangeDisplay, ConfidenceText, ErrorState, LoadingSkeleton, RiskText } from '../components/States.tsx';
-import { AlertTriangle, ArrowRight, ExternalLink, RefreshCw, Scale } from 'lucide-react';
+import { AlertTriangle, ArrowRight, ExternalLink, History, RefreshCw, Scale } from 'lucide-react';
 
 interface StockDetailPageProps {
   insCode: string;
@@ -147,7 +147,15 @@ export function StockDetailPage({
           بازگشت به رتبه‌بندی
         </button>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onNavigate(`/stocks/${encodeURIComponent(instrument.ins_code)}/history`)}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--accent)]/40 bg-[var(--accent)]/10 px-3 py-1.5 text-xs font-semibold text-[var(--accent)] hover:bg-[var(--accent)]/20 cursor-pointer"
+          >
+            <History className="h-3.5 w-3.5" aria-hidden="true" />
+            عملکرد تاریخی
+          </button>
           {!isReference && (
             <button
               type="button"

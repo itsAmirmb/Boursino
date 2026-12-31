@@ -124,6 +124,12 @@ export interface PortfolioInput {
   fetchedAt: string;
   advancers: number;
   decliners: number;
+  overrides?: {
+    buyFeeRate?: number;
+    minOrderToman?: number;
+    maxSectorWeightPct?: number;
+    maxStockWeightPct?: number;
+  };
 }
 
 /**
@@ -133,8 +139,11 @@ export interface PortfolioInput {
 export function buildBalancedPortfolio(input: PortfolioInput): PortfolioBuildResult {
   const budgetToman = Math.floor(input.budgetToman);
   const budgetRial = budgetToman * 10;
-  const buyFeeRate = PORTFOLIO_RULES.buyFeeRate;
-  const minOrderRial = PORTFOLIO_RULES.minOrderToman * 10;
+  const buyFeeRate = input.overrides?.buyFeeRate ?? PORTFOLIO_RULES.buyFeeRate;
+  const minOrderToman = input.overrides?.minOrderToman ?? PORTFOLIO_RULES.minOrderToman;
+  const maxSectorWeightPct = input.overrides?.maxSectorWeightPct ?? PORTFOLIO_RULES.maxSectorWeightPct;
+  const maxStockWeightPct = input.overrides?.maxStockWeightPct ?? PORTFOLIO_RULES.maxStockWeightPct;
+  const minOrderRial = minOrderToman * 10;
   const configHash = getConfigHash(SCORING_CONFIG);
 
   const scoreByIns = new Map(input.latestScores.map((s) => [s.ins_code, s]));
@@ -148,9 +157,9 @@ export function buildBalancedPortfolio(input: PortfolioInput): PortfolioBuildRes
     : 'بازار متعادل یا رو‌به‌رشد (ترکیب متوازن کیفیت امتیاز، نقدشوندگی و کنترل ریسک)';
 
   // Check absolute budget sufficiency
-  if (budgetToman < PORTFOLIO_RULES.minOrderToman) {
+  if (budgetToman < minOrderToman) {
     limitations.push(
-      `بودجه واردشده (${fmtTomanFa(budgetToman)} تومان) کمتر از حداقل سفارش مرسوم بورس تهران (${fmtTomanFa(PORTFOLIO_RULES.minOrderToman)} تومان) است و امکان ساخت سبد قابل معامله وجود ندارد.`,
+      `بودجه واردشده (${fmtTomanFa(budgetToman)} تومان) کمتر از حداقل سفارش مرسوم بورس تهران (${fmtTomanFa(minOrderToman)} تومان) است و امکان ساخت سبد قابل معامله وجود ندارد.`,
     );
     return {
       budget_toman: budgetToman,
@@ -162,7 +171,7 @@ export function buildBalancedPortfolio(input: PortfolioInput): PortfolioBuildRes
       cash_weight_pct: 100,
       allocated_weight_pct: 0,
       buy_fee_rate_pct: Number((buyFeeRate * 100).toFixed(4)),
-      min_order_toman: PORTFOLIO_RULES.minOrderToman,
+      min_order_toman: minOrderToman,
       selected_stock_count: 0,
       represented_sector_count: 0,
       total_available_sector_count: 0,
@@ -378,14 +387,14 @@ export function buildBalancedPortfolio(input: PortfolioInput): PortfolioBuildRes
   sectorCandidates.sort((a, b) => b.rawWeight - a.rawWeight);
 
   // Determine how many sectors the budget can realistically fund (>= minOrderToman each)
-  const maxSectorsByBudget = Math.max(1, Math.floor(budgetToman / PORTFOLIO_RULES.minOrderToman));
+  const maxSectorsByBudget = Math.max(1, Math.floor(budgetToman / minOrderToman));
   const activeSectors = sectorCandidates.slice(0, maxSectorsByBudget);
   const droppedSectors = sectorCandidates.slice(maxSectorsByBudget);
 
   for (const ds of droppedSectors) {
     excludedSectors.push({
       name: ds.industry,
-      reason_fa: `به دلیل محدودیت بودجه (حداقل ${fmtTomanFa(PORTFOLIO_RULES.minOrderToman)} تومان برای هر جایگاه)، اولویت با صنایع جذاب‌تر بود.`,
+      reason_fa: `به دلیل محدودیت بودجه (حداقل ${fmtTomanFa(minOrderToman)} تومان برای هر جایگاه)، اولویت با صنایع جذاب‌تر بود.`,
     });
   }
 
@@ -398,7 +407,7 @@ export function buildBalancedPortfolio(input: PortfolioInput): PortfolioBuildRes
   // Step 2 — Allocate budget across active sectors with concentration cap
   const maxSecWeightFrac =
     activeSectors.length >= 3
-      ? PORTFOLIO_RULES.maxSectorWeightPct / 100
+      ? maxSectorWeightPct / 100
       : activeSectors.length === 2
         ? 0.6
         : 1.0;
@@ -525,9 +534,9 @@ export function buildBalancedPortfolio(input: PortfolioInput): PortfolioBuildRes
   // Enforce global single-stock cap while keeping budget invariant
   const maxStockFrac =
     planned.length >= 5
-      ? PORTFOLIO_RULES.maxStockWeightPct / 100
+      ? maxStockWeightPct / 100
       : planned.length >= 3
-        ? 0.35
+        ? Math.max(0.35, maxStockWeightPct / 100)
         : planned.length === 2
           ? 0.55
           : 1.0;
@@ -782,7 +791,7 @@ export function buildBalancedPortfolio(input: PortfolioInput): PortfolioBuildRes
     cash_weight_pct: Number(((remainingCashToman / budgetToman) * 100).toFixed(2)),
     allocated_weight_pct: Number(((totalAllocatedToman / budgetToman) * 100).toFixed(2)),
     buy_fee_rate_pct: Number((buyFeeRate * 100).toFixed(4)),
-    min_order_toman: PORTFOLIO_RULES.minOrderToman,
+    min_order_toman: minOrderToman,
     selected_stock_count: positions.length,
     represented_sector_count: sectors.length,
     total_available_sector_count: allIndustries.size,
