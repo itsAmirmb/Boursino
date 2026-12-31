@@ -164,6 +164,7 @@ export class BoursinoStore {
         meta.latest_observed_date = rows[0].observed_date;
         meta.latest_published_at = rows[0].published_at;
         meta.latest_value = rows[0].value;
+        meta.freshness = 'end_of_day';
       }
       const dateCounts = new Map<string, number>();
       for (const r of rows) {
@@ -195,6 +196,8 @@ export class BoursinoStore {
       getBars: (insCode: string) => this.barsByIns.get(insCode) || [],
       getMarketDates: () => this.marketDates,
       getDataMode: () => this.dataMode,
+      getObservations: () => this.observations,
+      getSeriesMeta: () => this.seriesMeta,
     };
   }
 

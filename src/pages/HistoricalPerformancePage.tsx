@@ -13,6 +13,7 @@ import {
   toPersianDigits,
 } from '../lib/format.ts';
 import { PriceChart } from '../components/PriceChart.tsx';
+import { TimeframeSelector } from '../components/TimeframeSelector.tsx';
 import { ChangeDisplay, ErrorState, LoadingSkeleton } from '../components/States.tsx';
 import { AlertTriangle, ArrowDownUp, ArrowRight, Search } from 'lucide-react';
 
@@ -21,15 +22,6 @@ interface HistoricalPerformancePageProps {
   isDark: boolean;
   onNavigate: (path: string) => void;
 }
-
-const RANGE_OPTIONS: { value: HistoryRange; label: string }[] = [
-  { value: '1m', label: '۱ ماه' },
-  { value: '3m', label: '۳ ماه' },
-  { value: '6m', label: '۶ ماه' },
-  { value: '1y', label: '۱ سال' },
-  { value: '5y', label: '۵ سال' },
-  { value: 'all', label: 'کل سابقه' },
-];
 
 export function HistoricalPerformancePage({
   insCode,
@@ -216,23 +208,15 @@ export function HistoricalPerformancePage({
 
       {/* Interactive Candlestick + Volume Chart */}
       <section className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <div className="inline-flex flex-wrap rounded-md bg-[var(--bg-subtle)] p-0.5 gap-0.5">
-            {RANGE_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => setRange(opt.value)}
-                className={`px-3 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                  range === opt.value
-                    ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+        <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
+          <TimeframeSelector
+            value={range}
+            onChange={setRange}
+            availableRanges={history?.available_ranges}
+            availableSessions={history?.available_sessions}
+            earliestDate={history?.earliest_date}
+            latestDate={history?.latest_date}
+          />
 
           <div className="inline-flex rounded-md bg-[var(--bg-subtle)] p-0.5">
             <button

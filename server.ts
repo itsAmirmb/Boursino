@@ -6,6 +6,8 @@ import { z } from 'zod';
 import type {
   AdjustedBar,
   ApiEnvelope,
+  HistoryRange,
+  HistoryRangeAvailability,
   MarketContextPayload,
   MarketEvent,
   MarketOverviewPayload,
@@ -551,7 +553,10 @@ async function startServer() {
     }
 
     const qSchema = z.object({
-      range: z.enum(['1m', '3m', '6m', '1y', '5y', 'all']).optional().default('6m'),
+      range: z
+        .enum(['1d', '1w', '1m', '3m', '6m', '1y', '2y', '3y', '5y', '10y', 'all'])
+        .optional()
+        .default('6m'),
       adjusted: z.enum(['true', 'false']).optional().default('true'),
       basis: z.enum(['nominal', 'real', 'usd']).optional().default('nominal'),
     });
@@ -564,29 +569,104 @@ async function startServer() {
     const { range, adjusted, basis } = parsed.data;
     const raw = store.barsByIns.get(ins.ins_code) || [];
     const allAdjusted = adjustBars(raw, SCORING_CONFIG.adjustment_gap_threshold);
-    const sliceMap: Record<'1m' | '3m' | '6m' | '1y' | '5y' | 'all', number> = {
+    const sliceMap: Record<HistoryRange, number> = {
+      '1d': 1,
+      '1w': 5,
       '1m': 22,
       '3m': 65,
       '6m': 130,
       '1y': 260,
+      '2y': 520,
+      '3y': 780,
       '5y': 1250,
+      '10y': 2500,
       all: allAdjusted.length,
     };
-    const requestedSessions = sliceMap[range];
-    const barsSlice: AdjustedBar[] =
-      range === 'all'
-        ? allAdjusted.map((b) => ({ ...b }))
-        : allAdjusted.slice(-requestedSessions).map((b) => ({ ...b }));
+    const rangeLabelsFa: Record<HistoryRange, string> = {
+      '1d': '۱ روز',
+      '1w': '۱ هفته',
+      '1m': '۱ ماه',
+      '3m': '۳ ماه',
+      '6m': '۶ ماه',
+      '1y': '۱ سال',
+      '2y': '۲ سال',
+      '3y': '۳ سال',
+      '5y': '۵ سال',
+      '10y': '۱۰ سال',
+      all: 'کل سابقه',
+    };
 
     const earliestDate = allAdjusted[0]?.date ?? null;
     const latestDate = allAdjusted[allAdjusted.length - 1]?.date ?? null;
     const availableSessions = allAdjusted.length;
 
+    const availableRanges: HistoryRangeAvailability[] = (
+      ['1d', '1w', '1m', '3m', '6m', '1y', '2y', '3y', '5y', '10y', 'all'] as HistoryRange[]
+    ).map((r) => ({
+      range: r,
+      required_sessions: r === 'all' ? 1 : sliceMap[r],
+      available: r === 'all' ? availableSessions > 0 : availableSessions >= sliceMap[r],
+    }));
+
+    const requestedSessions = sliceMap[range];
+    let barsSlice: AdjustedBar[] =
+      range === 'all'
+        ? allAdjusted.map((b) => ({ ...b }))
+        : allAdjusted.slice(-requestedSessions).map((b) => ({ ...b }));
+
+    // Downsample very long histories (>1200 daily bars) into weekly OHLCV buckets to keep charts responsive
+    const rawBarCount = barsSlice.length;
+    let aggregated = false;
+    let aggregationInterval: 'daily' | 'weekly' = 'daily';
+    if (barsSlice.length > 1200) {
+      const buckets = new Map<string, AdjustedBar[]>();
+      for (const b of barsSlice) {
+        const dt = new Date(`${b.date}T12:00:00Z`);
+        // Group by ISO week (Monday-based key)
+        const day = dt.getUTCDay() || 7;
+        dt.setUTCDate(dt.getUTCDate() - day + 1);
+        const key = dt.toISOString().slice(0, 10);
+        const arr = buckets.get(key) || [];
+        arr.push(b);
+        buckets.set(key, arr);
+      }
+      const weekly: AdjustedBar[] = [];
+      for (const group of buckets.values()) {
+        const first = group[0];
+        const last = group[group.length - 1];
+        weekly.push({
+          ...last,
+          open: first.open,
+          high: Math.max(...group.map((g) => g.high)),
+          low: Math.min(...group.map((g) => g.low)),
+          close: last.close,
+          last: last.last,
+          adj_open: first.adj_open,
+          adj_high: Math.max(...group.map((g) => g.adj_high)),
+          adj_low: Math.min(...group.map((g) => g.adj_low)),
+          adj_close: last.adj_close,
+          adj_last: last.adj_last,
+          volume: group.reduce((a, g) => a + g.volume, 0),
+          value: group.reduce((a, g) => a + g.value, 0),
+          trades: group.reduce((a, g) => a + g.trades, 0),
+          has_gap_event: group.some((g) => g.has_gap_event),
+        });
+      }
+      barsSlice = weekly;
+      aggregated = true;
+      aggregationInterval = 'weekly';
+    }
+
     let missingHistoryNoteFa: string | null = null;
     if (availableSessions === 0) {
       missingHistoryNoteFa = 'هیچ سابقه معاملاتی برای این نماد در پایگاه داده موجود نیست.';
+    } else if (range === '1d') {
+      missingHistoryNoteFa =
+        'داده ذخیره‌شده از نوع پایان روز (روزانه) است و کندل‌های درون‌روزی در دسترس نیست؛ آخرین نشست معاملاتی نمایش داده می‌شود.';
     } else if (range !== 'all' && availableSessions < requestedSessions) {
-      missingHistoryNoteFa = `برای بازه انتخابی (${range === '5y' ? '۵ سال' : range === '1y' ? '۱ سال' : range === '6m' ? '۶ ماه' : range === '3m' ? '۳ ماه' : '۱ ماه'})، فقط ${availableSessions} نشست معاملاتی واقعی/ذخیره‌شده از ${earliestDate} تا ${latestDate} موجود است؛ داده‌ای تولید یا شبیه‌سازی نشده است.`;
+      missingHistoryNoteFa = `برای بازه انتخابی (${rangeLabelsFa[range]})، فقط ${availableSessions} نشست معاملاتی ذخیره‌شده از ${earliestDate} تا ${latestDate} موجود است؛ داده‌ای تولید یا شبیه‌سازی نشده است.`;
+    } else if (aggregated) {
+      missingHistoryNoteFa = `برای نمایش روان بازه طولانی، ${rawBarCount} کندل روزانه به ${barsSlice.length} کندل هفتگی تجمیع شده‌اند.`;
     }
 
     let periodReturnPct: number | null = null;
@@ -689,6 +769,11 @@ async function startServer() {
         avg_volume: avgVolume,
         total_volume: totalVolume,
         missing_history_note_fa: missingHistoryNoteFa,
+        available_ranges: availableRanges,
+        aggregated,
+        aggregation_interval: aggregationInterval,
+        raw_bar_count: rawBarCount,
+        displayed_bar_count: barsSlice.length,
         bars: barsSlice,
       }),
     );

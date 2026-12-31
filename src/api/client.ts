@@ -6,6 +6,8 @@ import type {
   BacktestSummaryRecord,
   EconomicObservation,
   EconomicSeriesMeta,
+  HistoryRange,
+  HistoryRangeAvailability,
   Instrument,
   MarketContextPayload,
   MarketEvent,
@@ -51,7 +53,7 @@ export interface InstrumentSearchHit {
   rank: number | null;
 }
 
-export type HistoryRange = '1m' | '3m' | '6m' | '1y' | '5y' | 'all';
+export type { HistoryRange };
 
 export interface HistoryPayload {
   ins_code: string;
@@ -72,6 +74,11 @@ export interface HistoryPayload {
   avg_volume?: number | null;
   total_volume?: number;
   missing_history_note_fa?: string | null;
+  available_ranges?: HistoryRangeAvailability[];
+  aggregated?: boolean;
+  aggregation_interval?: 'daily' | 'weekly';
+  raw_bar_count?: number;
+  displayed_bar_count?: number;
   bars: AdjustedBar[];
 }
 

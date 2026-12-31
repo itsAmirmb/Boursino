@@ -1595,6 +1595,300 @@ function buildBalancedPortfolio(input) {
 
 // server/backtest.ts
 import crypto2 from "node:crypto";
+
+// server/alternativeBenchmarks.ts
+var ALTERNATIVE_ASSET_SPECS = [
+  {
+    key: "usd_open",
+    seriesId: "usd_open",
+    titleFa: "\u062F\u0644\u0627\u0631 \u0622\u0632\u0627\u062F \u0622\u0645\u0631\u06CC\u06A9\u0627",
+    category: "currency",
+    unitLabelFa: "\u062F\u0644\u0627\u0631",
+    buyFeeRatePct: 0.5,
+    sellFeeRatePct: 0.5,
+    feeNoteFa: "\u0628\u0631\u0622\u0648\u0631\u062F \u0627\u0633\u067E\u0631\u062F \u0635\u0631\u0627\u0641\u06CC \u0622\u0632\u0627\u062F (\u06F0\u066B\u06F5\u066A \u062E\u0631\u06CC\u062F \u0648 \u06F0\u066B\u06F5\u066A \u0641\u0631\u0648\u0634).",
+    pricingRouteFa: "\u0646\u0631\u062E \u062F\u0644\u0627\u0631 \u0628\u0627\u0632\u0627\u0631 \u0622\u0632\u0627\u062F \u0627\u06CC\u0631\u0627\u0646 (\u062A\u0628\u062F\u06CC\u0644 \u0631\u06CC\u0627\u0644 \u0628\u0647 \u062A\u0648\u0645\u0627\u0646 \xF7 \u06F1\u06F0).",
+    isRial: true,
+    unavailableHintFa: "\u0633\u0631\u06CC \u062A\u0627\u0631\u06CC\u062E\u06CC \u0646\u0631\u062E \u062F\u0644\u0627\u0631 \u0622\u0632\u0627\u062F \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u0645\u0648\u062C\u0648\u062F \u0646\u06CC\u0633\u062A. \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u06CC\u062F \u0622\u0646 \u0631\u0627 \u062F\u0631 \u0628\u062E\u0634 \u0627\u0642\u062A\u0635\u0627\u062F (CSV) \u062F\u0631\u0648\u0646\u200C\u0631\u06CC\u0632\u06CC \u06A9\u0646\u06CC\u062F."
+  },
+  {
+    key: "gold_ayar",
+    seriesId: "gold_ayar",
+    titleFa: "\u0637\u0644\u0627 \u2014 \u0635\u0646\u062F\u0648\u0642 \u0639\u06CC\u0627\u0631 (\u0628\u0648\u0631\u0633 \u06A9\u0627\u0644\u0627)",
+    category: "gold",
+    unitLabelFa: "\u0648\u0627\u062D\u062F \u0635\u0646\u062F\u0648\u0642",
+    buyFeeRatePct: 0.116,
+    sellFeeRatePct: 0.116,
+    feeNoteFa: "\u06A9\u0627\u0631\u0645\u0632\u062F \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u0645\u0639\u0627\u0645\u0644\u0627\u062A \u0635\u0646\u062F\u0648\u0642\u200C\u0647\u0627\u06CC \u06A9\u0627\u0644\u0627\u06CC\u06CC \u0637\u0644\u0627 (\u06F0\u066B\u06F1\u06F1\u06F6\u066A \u062E\u0631\u06CC\u062F \u0648 \u0641\u0631\u0648\u0634).",
+    pricingRouteFa: "\u0642\u06CC\u0645\u062A \u067E\u0627\u06CC\u0627\u0646\u06CC \u0635\u0646\u062F\u0648\u0642 \u0637\u0644\u0627\u06CC \u0639\u06CC\u0627\u0631 \u0645\u0641\u06CC\u062F \u062F\u0631 \u0628\u0648\u0631\u0633 \u06A9\u0627\u0644\u0627 (\u0631\u06CC\u0627\u0644 \xF7 \u06F1\u06F0 = \u062A\u0648\u0645\u0627\u0646).",
+    isRial: true,
+    unavailableHintFa: "\u062F\u0627\u062F\u0647 \u062A\u0627\u0631\u06CC\u062E\u06CC \u0635\u0646\u062F\u0648\u0642 \u0637\u0644\u0627\u06CC \u0639\u06CC\u0627\u0631 \u0628\u0631\u0627\u06CC \u0628\u0627\u0632\u0647 \u0627\u0646\u062A\u062E\u0627\u0628\u06CC \u0645\u0648\u062C\u0648\u062F \u0646\u06CC\u0633\u062A."
+  },
+  {
+    key: "gold_18k_gram",
+    seriesId: "gold_18k_gram",
+    titleFa: "\u0637\u0644\u0627\u06CC \u06F1\u06F8 \u0639\u06CC\u0627\u0631 (\u0647\u0631 \u06AF\u0631\u0645)",
+    category: "gold",
+    unitLabelFa: "\u06AF\u0631\u0645",
+    buyFeeRatePct: 1.5,
+    sellFeeRatePct: 1,
+    feeNoteFa: "\u0628\u0631\u0622\u0648\u0631\u062F \u0627\u062E\u062A\u0644\u0627\u0641 \u062E\u0631\u06CC\u062F/\u0641\u0631\u0648\u0634 \u0648 \u0627\u062C\u0631\u062A \u0622\u0628\u200C\u0634\u062F\u0647/\u06F1\u06F8 \u0639\u06CC\u0627\u0631 (\u06F1\u066B\u06F5\u066A \u062E\u0631\u06CC\u062F\u060C \u06F1\u066A \u0641\u0631\u0648\u0634).",
+    pricingRouteFa: "\u0642\u06CC\u0645\u062A \u0647\u0631 \u06AF\u0631\u0645 \u0637\u0644\u0627\u06CC \u06F1\u06F8 \u0639\u06CC\u0627\u0631 \u0628\u0627\u0632\u0627\u0631 \u0627\u06CC\u0631\u0627\u0646 (\u0631\u06CC\u0627\u0644 \xF7 \u06F1\u06F0 = \u062A\u0648\u0645\u0627\u0646).",
+    isRial: true,
+    unavailableHintFa: "\u062F\u0627\u062F\u0647 \u062A\u0627\u0631\u06CC\u062E\u06CC \u0642\u06CC\u0645\u062A \u0647\u0631 \u06AF\u0631\u0645 \u0637\u0644\u0627\u06CC \u06F1\u06F8 \u0639\u06CC\u0627\u0631 \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u0645\u062A\u0635\u0644 \u0646\u06CC\u0633\u062A \u0648 \u0645\u0642\u062F\u0627\u0631 \u0633\u0627\u062E\u062A\u06AF\u06CC \u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646 \u0646\u0634\u062F\u0647 \u0627\u0633\u062A. \u0628\u0631\u0627\u06CC \u0641\u0639\u0627\u0644\u200C\u0633\u0627\u0632\u06CC\u060C CSV \u0648\u0627\u0642\u0639\u06CC \u0631\u0627 \u062F\u0631 \u0635\u0641\u062D\u0647 \xAB\u0627\u0642\u062A\u0635\u0627\u062F\xBB \u062F\u0631\u0648\u0646\u200C\u0631\u06CC\u0632\u06CC \u06A9\u0646\u06CC\u062F."
+  },
+  {
+    key: "gold_coin_emami",
+    seriesId: "gold_coin_emami",
+    titleFa: "\u0633\u06A9\u0647 \u0627\u0645\u0627\u0645\u06CC",
+    category: "gold",
+    unitLabelFa: "\u0639\u062F\u062F \u0633\u06A9\u0647",
+    buyFeeRatePct: 1,
+    sellFeeRatePct: 1,
+    feeNoteFa: "\u0628\u0631\u0622\u0648\u0631\u062F \u0627\u0633\u067E\u0631\u062F \u062E\u0631\u06CC\u062F/\u0641\u0631\u0648\u0634 \u0633\u06A9\u0647 \u0628\u0627\u0646\u06A9\u06CC (\u06F1\u066A \u062E\u0631\u06CC\u062F \u0648 \u06F1\u066A \u0641\u0631\u0648\u0634).",
+    pricingRouteFa: "\u0642\u06CC\u0645\u062A \u0633\u06A9\u0647 \u0627\u0645\u0627\u0645\u06CC \u0628\u0627\u0632\u0627\u0631 \u0627\u06CC\u0631\u0627\u0646 (\u0631\u06CC\u0627\u0644 \xF7 \u06F1\u06F0 = \u062A\u0648\u0645\u0627\u0646).",
+    isRial: true,
+    unavailableHintFa: "\u062F\u0627\u062F\u0647 \u062A\u0627\u0631\u06CC\u062E\u06CC \u0633\u06A9\u0647 \u0627\u0645\u0627\u0645\u06CC \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u0645\u062A\u0635\u0644 \u0646\u06CC\u0633\u062A \u0648 \u0645\u0642\u062F\u0627\u0631 \u0633\u0627\u062E\u062A\u06AF\u06CC \u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646 \u0646\u0634\u062F\u0647 \u0627\u0633\u062A. \u0628\u0631\u0627\u06CC \u0641\u0639\u0627\u0644\u200C\u0633\u0627\u0632\u06CC\u060C CSV \u0648\u0627\u0642\u0639\u06CC \u0631\u0627 \u062F\u0631 \u0635\u0641\u062D\u0647 \xAB\u0627\u0642\u062A\u0635\u0627\u062F\xBB \u062F\u0631\u0648\u0646\u200C\u0631\u06CC\u0632\u06CC \u06A9\u0646\u06CC\u062F."
+  },
+  {
+    key: "btc_toman",
+    seriesId: "btc_usd",
+    titleFa: "\u0628\u06CC\u062A\u200C\u06A9\u0648\u06CC\u0646 (BTC)",
+    category: "crypto",
+    unitLabelFa: "BTC",
+    buyFeeRatePct: 0.85,
+    sellFeeRatePct: 0.85,
+    feeNoteFa: "\u0628\u0631\u0622\u0648\u0631\u062F \u0647\u0632\u06CC\u0646\u0647 \u062A\u0628\u062F\u06CC\u0644 \u0631\u06CC\u0627\u0644/\u062A\u062A\u0631 \u0648 \u06A9\u0627\u0631\u0645\u0632\u062F \u0635\u0631\u0627\u0641\u06CC \u0631\u0645\u0632\u0627\u0631\u0632 (\u06F0\u066B\u06F5\u066A \u062A\u0628\u062F\u06CC\u0644 \u0627\u0631\u0632 + \u06F0\u066B\u06F3\u06F5\u066A \u0645\u0639\u0627\u0645\u0644\u0647 \u062F\u0631 \u0647\u0631 \u0637\u0631\u0641).",
+    pricingRouteFa: "BTC/USD \xD7 \u0646\u0631\u062E \u062F\u0644\u0627\u0631 \u0628\u0627\u0632\u0627\u0631 \u0622\u0632\u0627\u062F (usd_open) \xF7 \u06F1\u06F0 (\u062A\u0628\u062F\u06CC\u0644 \u0628\u0647 \u062A\u0648\u0645\u0627\u0646).",
+    isRial: false,
+    needsUsdConversion: true,
+    unavailableHintFa: "\u062F\u0627\u062F\u0647 \u062A\u0627\u0631\u06CC\u062E\u06CC BTC/USD \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u0645\u062A\u0635\u0644 \u0646\u06CC\u0633\u062A \u0648 \u0642\u06CC\u0645\u062A \u0628\u06CC\u0646\u200C\u0627\u0644\u0645\u0644\u0644\u06CC \u0628\u062F\u0648\u0646 \u0647\u0645\u200C\u062A\u0631\u0627\u0632\u06CC \u062A\u0627\u0631\u06CC\u062E\u06CC \u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646 \u0646\u0634\u062F\u0647 \u0627\u0633\u062A. \u0628\u0631\u0627\u06CC \u0641\u0639\u0627\u0644\u200C\u0633\u0627\u0632\u06CC\u060C CSV \u0648\u0627\u0642\u0639\u06CC BTC/USD \u0631\u0627 \u062F\u0631 \u0635\u0641\u062D\u0647 \xAB\u0627\u0642\u062A\u0635\u0627\u062F\xBB \u062F\u0631\u0648\u0646\u200C\u0631\u06CC\u0632\u06CC \u06A9\u0646\u06CC\u062F."
+  }
+];
+function findNearestOnOrBefore(series, targetDate) {
+  let found = null;
+  for (const pt of series) {
+    if (pt.date <= targetDate) found = pt;
+    else break;
+  }
+  return found;
+}
+function buildTomanSeries(spec, observations, asOfDate) {
+  const rawSeries = buildAsOfSeries(observations, spec.seriesId, asOfDate).filter((p) => Number.isFinite(p.value) && p.value > 0);
+  if (rawSeries.length === 0) return [];
+  if (!spec.needsUsdConversion) {
+    return rawSeries.map((p) => ({
+      date: p.date,
+      valueToman: spec.isRial ? p.value / 10 : p.value
+    }));
+  }
+  const usdSeries = buildAsOfSeries(observations, "usd_open", asOfDate).filter((p) => Number.isFinite(p.value) && p.value > 0);
+  if (usdSeries.length === 0) return [];
+  const converted = [];
+  for (const pt of rawSeries) {
+    const fx = findNearestOnOrBefore(usdSeries, pt.date);
+    if (!fx) continue;
+    converted.push({
+      date: pt.date,
+      valueToman: pt.value * fx.value / 10
+    });
+  }
+  return converted;
+}
+function makeUnavailable(spec, initialCapitalToman, dataMode, source, reasonFa) {
+  return {
+    key: spec.key,
+    series_id: spec.seriesId,
+    title_fa: spec.titleFa,
+    category: spec.category,
+    status: "unavailable",
+    unavailable_reason_fa: reasonFa,
+    source,
+    data_mode: dataMode,
+    pricing_route_fa: spec.pricingRouteFa,
+    unit_label_fa: spec.unitLabelFa,
+    latest_available_date: null,
+    buy_fee_rate_pct: spec.buyFeeRatePct,
+    sell_fee_rate_pct: spec.sellFeeRatePct,
+    fee_note_fa: spec.feeNoteFa,
+    initial_capital_toman: initialCapitalToman,
+    entry_date: null,
+    exit_date: null,
+    entry_price_toman: null,
+    exit_price_toman: null,
+    initial_quantity: null,
+    final_quantity: null,
+    buy_fee_toman: null,
+    estimated_sell_fee_toman: null,
+    final_value_toman: null,
+    final_net_value_toman: null,
+    pnl_toman: null,
+    return_pct: null,
+    max_drawdown_pct: null,
+    curve: []
+  };
+}
+function evaluateAlternativeBenchmarks(params) {
+  const {
+    observations,
+    seriesMeta,
+    simDates,
+    initialCapitalToman,
+    constructionDate,
+    evaluationDate,
+    dataMode
+  } = params;
+  const metaById = new Map(seriesMeta.map((m) => [m.id, m]));
+  const results = [];
+  for (const spec of ALTERNATIVE_ASSET_SPECS) {
+    const meta = metaById.get(spec.seriesId);
+    const sourceLabel = meta?.source ?? null;
+    const tomanSeries = buildTomanSeries(spec, observations, evaluationDate);
+    if (tomanSeries.length === 0) {
+      results.push(
+        makeUnavailable(spec, initialCapitalToman, dataMode, sourceLabel, spec.unavailableHintFa)
+      );
+      continue;
+    }
+    const mapped = tomanSeries.map((p) => ({ date: p.date, value: p.valueToman }));
+    const entryPt = findNearestOnOrBefore(mapped, constructionDate);
+    const exitPt = findNearestOnOrBefore(mapped, evaluationDate);
+    if (!entryPt) {
+      results.push(
+        makeUnavailable(
+          spec,
+          initialCapitalToman,
+          dataMode,
+          sourceLabel,
+          `\u062F\u0627\u062F\u0647 \u062A\u0627\u0631\u06CC\u062E\u06CC \xAB${spec.titleFa}\xBB \u0628\u0631\u0627\u06CC \u062A\u0627\u0631\u06CC\u062E \u0634\u0631\u0648\u0639 (${constructionDate}) \u06CC\u0627 \u067E\u06CC\u0634 \u0627\u0632 \u0622\u0646 \u062F\u0631 \u062F\u0633\u062A\u0631\u0633 \u0646\u06CC\u0633\u062A (\u0642\u062F\u06CC\u0645\u06CC\u200C\u062A\u0631\u06CC\u0646 \u0631\u06A9\u0648\u0631\u062F: ${tomanSeries[0].date}).`
+        )
+      );
+      continue;
+    }
+    if (!exitPt || exitPt.value <= 0 || entryPt.value <= 0) {
+      results.push(
+        makeUnavailable(
+          spec,
+          initialCapitalToman,
+          dataMode,
+          sourceLabel,
+          `\u062F\u0627\u062F\u0647 \u062A\u0627\u0631\u06CC\u062E\u06CC \u0645\u0639\u062A\u0628\u0631 \xAB${spec.titleFa}\xBB \u062F\u0631 \u062A\u0627\u0631\u06CC\u062E \u0627\u0631\u0632\u06CC\u0627\u0628\u06CC (${evaluationDate}) \u062F\u0631 \u062F\u0633\u062A\u0631\u0633 \u0646\u06CC\u0633\u062A.`
+        )
+      );
+      continue;
+    }
+    const buyFeeRate = spec.buyFeeRatePct / 100;
+    const sellFeeRate = spec.sellFeeRatePct / 100;
+    const principalToman = initialCapitalToman / (1 + buyFeeRate);
+    const buyFeeToman = Math.round(initialCapitalToman - principalToman);
+    const quantity = principalToman / entryPt.value;
+    let peakVal = initialCapitalToman;
+    let maxDrawdownPct = 0;
+    const curve = [];
+    for (const date of simDates) {
+      const pt = findNearestOnOrBefore(mapped, date) ?? entryPt;
+      const valToman = quantity * pt.value;
+      if (valToman > peakVal) peakVal = valToman;
+      const ddPct = peakVal > 0 ? (valToman - peakVal) / peakVal * 100 : 0;
+      if (ddPct < maxDrawdownPct) maxDrawdownPct = ddPct;
+      const retPct = (valToman - initialCapitalToman) / initialCapitalToman * 100;
+      curve.push({
+        date,
+        value_toman: Math.round(valToman),
+        return_pct: Number(retPct.toFixed(2)),
+        drawdown_pct: Number(ddPct.toFixed(2))
+      });
+    }
+    const finalValueToman = Math.round(quantity * exitPt.value);
+    const estSellFeeToman = Math.round(finalValueToman * sellFeeRate);
+    const finalNetValueToman = finalValueToman - estSellFeeToman;
+    const pnlToman = finalValueToman - initialCapitalToman;
+    const returnPct = (finalValueToman - initialCapitalToman) / initialCapitalToman * 100;
+    results.push({
+      key: spec.key,
+      series_id: spec.seriesId,
+      title_fa: spec.titleFa,
+      category: spec.category,
+      status: "available",
+      unavailable_reason_fa: null,
+      source: sourceLabel,
+      data_mode: dataMode,
+      pricing_route_fa: spec.pricingRouteFa,
+      unit_label_fa: spec.unitLabelFa,
+      latest_available_date: exitPt.date,
+      buy_fee_rate_pct: spec.buyFeeRatePct,
+      sell_fee_rate_pct: spec.sellFeeRatePct,
+      fee_note_fa: spec.feeNoteFa,
+      initial_capital_toman: initialCapitalToman,
+      entry_date: entryPt.date,
+      exit_date: exitPt.date,
+      entry_price_toman: Number(entryPt.value.toFixed(spec.category === "crypto" ? 0 : 1)),
+      exit_price_toman: Number(exitPt.value.toFixed(spec.category === "crypto" ? 0 : 1)),
+      initial_quantity: Number(quantity.toFixed(spec.category === "crypto" ? 6 : 4)),
+      final_quantity: Number(quantity.toFixed(spec.category === "crypto" ? 6 : 4)),
+      buy_fee_toman: buyFeeToman,
+      estimated_sell_fee_toman: estSellFeeToman,
+      final_value_toman: finalValueToman,
+      final_net_value_toman: finalNetValueToman,
+      pnl_toman: pnlToman,
+      return_pct: Number(returnPct.toFixed(2)),
+      max_drawdown_pct: Number(maxDrawdownPct.toFixed(2)),
+      curve
+    });
+  }
+  return results;
+}
+function generateComparisonInsightsFa(params) {
+  const { portfolioReturnPct, portfolioMaxDdPct, alternatives } = params;
+  const available = alternatives.filter(
+    (a) => a.status === "available" && a.return_pct !== null && a.max_drawdown_pct !== null
+  );
+  if (available.length === 0) {
+    return ["\u0647\u06CC\u0686 \u0633\u0631\u06CC \u062A\u0627\u0631\u06CC\u062E\u06CC \u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646\u06CC \u0628\u0631\u0627\u06CC \u0645\u0642\u0627\u06CC\u0633\u0647 \u062F\u0631 \u0627\u06CC\u0646 \u0628\u0627\u0632\u0647 \u062F\u0631 \u062F\u0633\u062A\u0631\u0633 \u0646\u0628\u0648\u062F."];
+  }
+  const insights = [];
+  const scenarios = [
+    { label: "\u0633\u0628\u062F \u067E\u06CC\u0634\u0646\u0647\u0627\u062F\u06CC \u0628\u0648\u0631\u0633\u06CC\u0646\u0648", ret: portfolioReturnPct, dd: portfolioMaxDdPct },
+    ...available.map((a) => ({ label: a.title_fa, ret: a.return_pct, dd: a.max_drawdown_pct }))
+  ];
+  const top = [...scenarios].sort((a, b) => b.ret - a.ret)[0];
+  insights.push(
+    `\u062F\u0631 \u0627\u06CC\u0646 \u0628\u0627\u0632\u0647\u060C \xAB${top.label}\xBB \u0628\u0627 \u0628\u0627\u0632\u062F\u0647 ${top.ret > 0 ? "+" : ""}${toPersianDigits(top.ret.toFixed(2))}\u066A \u0628\u0627\u0644\u0627\u062A\u0631\u06CC\u0646 \u0628\u0627\u0632\u062F\u0647 \u0631\u0627 \u062B\u0628\u062A \u06A9\u0631\u062F.`
+  );
+  for (const alt of available) {
+    const diff = portfolioReturnPct - alt.return_pct;
+    if (Math.abs(diff) < 0.05) {
+      insights.push(`\u0628\u0627\u0632\u062F\u0647 \u0633\u0628\u062F \u0628\u0648\u0631\u0633\u06CC\u0646\u0648 \u062A\u0642\u0631\u06CC\u0628\u0627\u064B \u0647\u0645\u200C\u0633\u0637\u062D \xAB${alt.title_fa}\xBB \u0628\u0648\u062F\u0647 \u0627\u0633\u062A.`);
+    } else if (diff > 0) {
+      insights.push(
+        `\u0633\u0628\u062F \u0628\u0648\u0631\u0633\u06CC\u0646\u0648 ${toPersianDigits(diff.toFixed(2))} \u0648\u0627\u062D\u062F \u062F\u0631\u0635\u062F \u0628\u0647\u062A\u0631 \u0627\u0632 \xAB${alt.title_fa}\xBB \u0639\u0645\u0644 \u06A9\u0631\u062F.`
+      );
+    } else {
+      insights.push(
+        `\xAB${alt.title_fa}\xBB ${toPersianDigits(Math.abs(diff).toFixed(2))} \u0648\u0627\u062D\u062F \u062F\u0631\u0635\u062F \u0628\u0627\u0632\u062F\u0647 \u0628\u06CC\u0634\u062A\u0631\u06CC \u0646\u0633\u0628\u062A \u0628\u0647 \u0633\u0628\u062F \u0628\u0648\u0631\u0633\u06CC\u0646\u0648 \u062F\u0627\u0634\u062A.`
+      );
+    }
+  }
+  const worstDdAlt = [...available].sort((a, b) => a.max_drawdown_pct - b.max_drawdown_pct)[0];
+  if (worstDdAlt && portfolioMaxDdPct > worstDdAlt.max_drawdown_pct + 0.5) {
+    insights.push(
+      `\u062D\u062F\u0627\u06A9\u062B\u0631 \u0627\u0641\u062A \u0627\u0632 \u0642\u0644\u0647 \u0633\u0628\u062F \u0628\u0648\u0631\u0633\u06CC\u0646\u0648 (${toPersianDigits(Math.abs(portfolioMaxDdPct).toFixed(2))}\u066A) \u06A9\u0645\u062A\u0631 \u0627\u0632 \xAB${worstDdAlt.title_fa}\xBB (${toPersianDigits(Math.abs(worstDdAlt.max_drawdown_pct).toFixed(2))}\u066A) \u0628\u0648\u062F.`
+    );
+  } else if (worstDdAlt && worstDdAlt.max_drawdown_pct > portfolioMaxDdPct + 0.5) {
+    insights.push(
+      `\xAB${worstDdAlt.title_fa}\xBB \u0627\u0641\u062A \u0627\u0632 \u0642\u0644\u0647 \u06A9\u0645\u062A\u0631\u06CC (${toPersianDigits(Math.abs(worstDdAlt.max_drawdown_pct).toFixed(2))}\u066A) \u0646\u0633\u0628\u062A \u0628\u0647 \u0633\u0628\u062F \u0628\u0648\u0631\u0633\u06CC\u0646\u0648 (${toPersianDigits(Math.abs(portfolioMaxDdPct).toFixed(2))}\u066A) \u062A\u062C\u0631\u0628\u0647 \u06A9\u0631\u062F.`
+    );
+  }
+  const unavailableCount = alternatives.filter((a) => a.status === "unavailable").length;
+  if (unavailableCount > 0) {
+    insights.push(
+      `${toPersianDigits(unavailableCount)} \u062F\u0627\u0631\u0627\u06CC\u06CC \u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646 \u0628\u0647 \u062F\u0644\u06CC\u0644 \u0646\u0628\u0648\u062F \u0633\u0631\u06CC \u062A\u0627\u0631\u06CC\u062E\u06CC \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u0645\u062D\u0627\u0633\u0628\u0647 \u0646\u0634\u062F\u0646\u062F\u061B \u0647\u06CC\u0686 \u062F\u0627\u062F\u0647 \u0633\u0627\u062E\u062A\u06AF\u06CC \u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646 \u0646\u0634\u062F\u0647 \u0627\u0633\u062A.`
+    );
+  }
+  return insights;
+}
+
+// server/backtest.ts
 var DEFAULT_BACKTEST_CONFIG = {
   buy_fee_rate_pct: Number((PORTFOLIO_RULES.buyFeeRate * 100).toFixed(4)),
   sell_fee_rate_pct: 0.88,
@@ -1882,6 +2176,22 @@ function runBacktest(provider, params) {
       `\u062A\u0627\u0631\u06CC\u062E \u0633\u0627\u062E\u062A \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647 (${params.constructionDate}) \u0631\u0648\u0632 \u0645\u0639\u0627\u0645\u0644\u0627\u062A\u06CC \u0646\u0628\u0648\u062F\u061B \u0622\u062E\u0631\u06CC\u0646 \u0646\u0634\u0633\u062A \u0645\u0639\u0627\u0645\u0644\u0627\u062A\u06CC \u0642\u0628\u0644 \u0627\u0632 \u0622\u0646 (${actualConstructionDate}) \u0645\u0628\u0646\u0627 \u0642\u0631\u0627\u0631 \u06AF\u0631\u0641\u062A.`
     );
   }
+  const altObservations = provider.getObservations ? provider.getObservations() : [];
+  const altMeta = provider.getSeriesMeta ? provider.getSeriesMeta() : [];
+  const alternativeBenchmarks = evaluateAlternativeBenchmarks({
+    observations: altObservations,
+    seriesMeta: altMeta,
+    simDates,
+    initialCapitalToman,
+    constructionDate: actualConstructionDate,
+    evaluationDate: actualEvaluationDate,
+    dataMode: provider.getDataMode()
+  });
+  const comparisonInsightsFa = generateComparisonInsightsFa({
+    portfolioReturnPct: Number(totalReturnPct.toFixed(2)),
+    portfolioMaxDdPct: Number(maxDrawdownPct.toFixed(2)),
+    alternatives: alternativeBenchmarks
+  });
   return {
     id: `bt-${crypto2.randomUUID().slice(0, 8)}`,
     created_at: (/* @__PURE__ */ new Date()).toISOString(),
@@ -1919,7 +2229,9 @@ function runBacktest(provider, params) {
     missing_datasets_fa: missingDatasetsFa,
     portfolio_snapshot: snapshot,
     positions,
-    equity_curve: equityCurve
+    equity_curve: equityCurve,
+    alternative_benchmarks: alternativeBenchmarks,
+    comparison_insights_fa: comparisonInsightsFa
   };
 }
 
@@ -2274,6 +2586,48 @@ function buildFixtureDataset() {
       latest_value: ayarBars[ayarBars.length - 1]?.close ?? 78500,
       freshness: "end_of_day",
       revision_count: 0
+    },
+    {
+      id: "gold_18k_gram",
+      title_fa: "\u0637\u0644\u0627\u06CC \u06F1\u06F8 \u0639\u06CC\u0627\u0631 (\u0647\u0631 \u06AF\u0631\u0645 \u2014 \u0628\u0627\u0632\u0627\u0631 \u0627\u06CC\u0631\u0627\u0646)",
+      group: "gold",
+      unit: "\u0631\u06CC\u0627\u0644",
+      frequency: "daily",
+      source: "csv-import-required",
+      description_fa: "\u0633\u0631\u06CC \u062A\u0627\u0631\u06CC\u062E\u06CC \u0642\u06CC\u0645\u062A \u0647\u0631 \u06AF\u0631\u0645 \u0637\u0644\u0627\u06CC \u06F1\u06F8 \u0639\u06CC\u0627\u0631 \u0628\u0627\u0632\u0627\u0631 \u0627\u06CC\u0631\u0627\u0646. \u062A\u0627 \u0632\u0645\u0627\u0646 \u062F\u0631\u0648\u0646\u200C\u0631\u06CC\u0632\u06CC CSV \u0645\u0639\u062A\u0628\u0631\u060C \u062F\u0631 \u0645\u0642\u0627\u06CC\u0633\u0647 \u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646 \u0628\u0647 \u0639\u0646\u0648\u0627\u0646 \xAB\u0646\u0627\u0645\u0648\u062C\u0648\u062F\xBB \u0646\u0645\u0627\u06CC\u0634 \u062F\u0627\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F.",
+      latest_observed_date: null,
+      latest_published_at: null,
+      latest_value: null,
+      freshness: "unavailable",
+      revision_count: 0
+    },
+    {
+      id: "gold_coin_emami",
+      title_fa: "\u0633\u06A9\u0647 \u0627\u0645\u0627\u0645\u06CC (\u0628\u0627\u0632\u0627\u0631 \u0627\u06CC\u0631\u0627\u0646)",
+      group: "gold",
+      unit: "\u0631\u06CC\u0627\u0644",
+      frequency: "daily",
+      source: "csv-import-required",
+      description_fa: "\u0633\u0631\u06CC \u062A\u0627\u0631\u06CC\u062E\u06CC \u0642\u06CC\u0645\u062A \u0633\u06A9\u0647 \u0627\u0645\u0627\u0645\u06CC \u0628\u0627\u0632\u0627\u0631 \u0627\u06CC\u0631\u0627\u0646. \u062A\u0627 \u0632\u0645\u0627\u0646 \u062F\u0631\u0648\u0646\u200C\u0631\u06CC\u0632\u06CC CSV \u0645\u0639\u062A\u0628\u0631\u060C \u062F\u0631 \u0645\u0642\u0627\u06CC\u0633\u0647 \u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646 \u0628\u0647 \u0639\u0646\u0648\u0627\u0646 \xAB\u0646\u0627\u0645\u0648\u062C\u0648\u062F\xBB \u0646\u0645\u0627\u06CC\u0634 \u062F\u0627\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F.",
+      latest_observed_date: null,
+      latest_published_at: null,
+      latest_value: null,
+      freshness: "unavailable",
+      revision_count: 0
+    },
+    {
+      id: "btc_usd",
+      title_fa: "\u0628\u06CC\u062A\u200C\u06A9\u0648\u06CC\u0646 (BTC/USD \u2014 \u0645\u0628\u0646\u0627\u06CC \u062A\u0628\u062F\u06CC\u0644 \u0628\u0647 \u062A\u0648\u0645\u0627\u0646)",
+      group: "market",
+      unit: "\u062F\u0644\u0627\u0631 \u0622\u0645\u0631\u06CC\u06A9\u0627",
+      frequency: "daily",
+      source: "csv-import-required",
+      description_fa: "\u0633\u0631\u06CC \u062A\u0627\u0631\u06CC\u062E\u06CC \u0642\u06CC\u0645\u062A \u0628\u06CC\u062A\u200C\u06A9\u0648\u06CC\u0646 \u0628\u0647 \u062F\u0644\u0627\u0631. \u0647\u0646\u06AF\u0627\u0645 \u0645\u062D\u0627\u0633\u0628\u0647 \u062F\u0631 \u0628\u06A9\u200C\u062A\u0633\u062A\u060C \u0628\u0627 \u0646\u0631\u062E \u0631\u0648\u0632 \u062F\u0644\u0627\u0631 \u0628\u0627\u0632\u0627\u0631 \u0622\u0632\u0627\u062F (usd_open) \u0648 \u06A9\u0627\u0631\u0645\u0632\u062F \u062A\u0628\u062F\u06CC\u0644 \u0628\u0647 \u062A\u0648\u0645\u0627\u0646 \u062A\u0628\u062F\u06CC\u0644 \u0645\u06CC\u200C\u0634\u0648\u062F.",
+      latest_observed_date: null,
+      latest_published_at: null,
+      latest_value: null,
+      freshness: "unavailable",
+      revision_count: 0
     }
   ];
   const events = [
@@ -2459,6 +2813,7 @@ var BoursinoStore = class {
         meta.latest_observed_date = rows[0].observed_date;
         meta.latest_published_at = rows[0].published_at;
         meta.latest_value = rows[0].value;
+        meta.freshness = "end_of_day";
       }
       const dateCounts = /* @__PURE__ */ new Map();
       for (const r of rows) {
@@ -2486,7 +2841,9 @@ var BoursinoStore = class {
       getInstruments: () => this.instruments,
       getBars: (insCode) => this.barsByIns.get(insCode) || [],
       getMarketDates: () => this.marketDates,
-      getDataMode: () => this.dataMode
+      getDataMode: () => this.dataMode,
+      getObservations: () => this.observations,
+      getSeriesMeta: () => this.seriesMeta
     };
   }
   saveBacktest(run) {
@@ -3216,7 +3573,7 @@ async function startServer() {
       return;
     }
     const qSchema = z.object({
-      range: z.enum(["1m", "3m", "6m", "1y", "5y", "all"]).optional().default("6m"),
+      range: z.enum(["1d", "1w", "1m", "3m", "6m", "1y", "2y", "3y", "5y", "10y", "all"]).optional().default("6m"),
       adjusted: z.enum(["true", "false"]).optional().default("true"),
       basis: z.enum(["nominal", "real", "usd"]).optional().default("nominal")
     });
@@ -3229,23 +3586,90 @@ async function startServer() {
     const raw = store.barsByIns.get(ins.ins_code) || [];
     const allAdjusted = adjustBars(raw, SCORING_CONFIG.adjustment_gap_threshold);
     const sliceMap = {
+      "1d": 1,
+      "1w": 5,
       "1m": 22,
       "3m": 65,
       "6m": 130,
       "1y": 260,
+      "2y": 520,
+      "3y": 780,
       "5y": 1250,
+      "10y": 2500,
       all: allAdjusted.length
     };
-    const requestedSessions = sliceMap[range];
-    const barsSlice = range === "all" ? allAdjusted.map((b) => ({ ...b })) : allAdjusted.slice(-requestedSessions).map((b) => ({ ...b }));
+    const rangeLabelsFa = {
+      "1d": "\u06F1 \u0631\u0648\u0632",
+      "1w": "\u06F1 \u0647\u0641\u062A\u0647",
+      "1m": "\u06F1 \u0645\u0627\u0647",
+      "3m": "\u06F3 \u0645\u0627\u0647",
+      "6m": "\u06F6 \u0645\u0627\u0647",
+      "1y": "\u06F1 \u0633\u0627\u0644",
+      "2y": "\u06F2 \u0633\u0627\u0644",
+      "3y": "\u06F3 \u0633\u0627\u0644",
+      "5y": "\u06F5 \u0633\u0627\u0644",
+      "10y": "\u06F1\u06F0 \u0633\u0627\u0644",
+      all: "\u06A9\u0644 \u0633\u0627\u0628\u0642\u0647"
+    };
     const earliestDate = allAdjusted[0]?.date ?? null;
     const latestDate = allAdjusted[allAdjusted.length - 1]?.date ?? null;
     const availableSessions = allAdjusted.length;
+    const availableRanges = ["1d", "1w", "1m", "3m", "6m", "1y", "2y", "3y", "5y", "10y", "all"].map((r) => ({
+      range: r,
+      required_sessions: r === "all" ? 1 : sliceMap[r],
+      available: r === "all" ? availableSessions > 0 : availableSessions >= sliceMap[r]
+    }));
+    const requestedSessions = sliceMap[range];
+    let barsSlice = range === "all" ? allAdjusted.map((b) => ({ ...b })) : allAdjusted.slice(-requestedSessions).map((b) => ({ ...b }));
+    const rawBarCount = barsSlice.length;
+    let aggregated = false;
+    let aggregationInterval = "daily";
+    if (barsSlice.length > 1200) {
+      const buckets = /* @__PURE__ */ new Map();
+      for (const b of barsSlice) {
+        const dt = /* @__PURE__ */ new Date(`${b.date}T12:00:00Z`);
+        const day = dt.getUTCDay() || 7;
+        dt.setUTCDate(dt.getUTCDate() - day + 1);
+        const key = dt.toISOString().slice(0, 10);
+        const arr = buckets.get(key) || [];
+        arr.push(b);
+        buckets.set(key, arr);
+      }
+      const weekly = [];
+      for (const group of buckets.values()) {
+        const first = group[0];
+        const last = group[group.length - 1];
+        weekly.push({
+          ...last,
+          open: first.open,
+          high: Math.max(...group.map((g) => g.high)),
+          low: Math.min(...group.map((g) => g.low)),
+          close: last.close,
+          last: last.last,
+          adj_open: first.adj_open,
+          adj_high: Math.max(...group.map((g) => g.adj_high)),
+          adj_low: Math.min(...group.map((g) => g.adj_low)),
+          adj_close: last.adj_close,
+          adj_last: last.adj_last,
+          volume: group.reduce((a, g) => a + g.volume, 0),
+          value: group.reduce((a, g) => a + g.value, 0),
+          trades: group.reduce((a, g) => a + g.trades, 0),
+          has_gap_event: group.some((g) => g.has_gap_event)
+        });
+      }
+      barsSlice = weekly;
+      aggregated = true;
+      aggregationInterval = "weekly";
+    }
     let missingHistoryNoteFa = null;
     if (availableSessions === 0) {
       missingHistoryNoteFa = "\u0647\u06CC\u0686 \u0633\u0627\u0628\u0642\u0647 \u0645\u0639\u0627\u0645\u0644\u0627\u062A\u06CC \u0628\u0631\u0627\u06CC \u0627\u06CC\u0646 \u0646\u0645\u0627\u062F \u062F\u0631 \u067E\u0627\u06CC\u06AF\u0627\u0647 \u062F\u0627\u062F\u0647 \u0645\u0648\u062C\u0648\u062F \u0646\u06CC\u0633\u062A.";
+    } else if (range === "1d") {
+      missingHistoryNoteFa = "\u062F\u0627\u062F\u0647 \u0630\u062E\u06CC\u0631\u0647\u200C\u0634\u062F\u0647 \u0627\u0632 \u0646\u0648\u0639 \u067E\u0627\u06CC\u0627\u0646 \u0631\u0648\u0632 (\u0631\u0648\u0632\u0627\u0646\u0647) \u0627\u0633\u062A \u0648 \u06A9\u0646\u062F\u0644\u200C\u0647\u0627\u06CC \u062F\u0631\u0648\u0646\u200C\u0631\u0648\u0632\u06CC \u062F\u0631 \u062F\u0633\u062A\u0631\u0633 \u0646\u06CC\u0633\u062A\u061B \u0622\u062E\u0631\u06CC\u0646 \u0646\u0634\u0633\u062A \u0645\u0639\u0627\u0645\u0644\u0627\u062A\u06CC \u0646\u0645\u0627\u06CC\u0634 \u062F\u0627\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F.";
     } else if (range !== "all" && availableSessions < requestedSessions) {
-      missingHistoryNoteFa = `\u0628\u0631\u0627\u06CC \u0628\u0627\u0632\u0647 \u0627\u0646\u062A\u062E\u0627\u0628\u06CC (${range === "5y" ? "\u06F5 \u0633\u0627\u0644" : range === "1y" ? "\u06F1 \u0633\u0627\u0644" : range === "6m" ? "\u06F6 \u0645\u0627\u0647" : range === "3m" ? "\u06F3 \u0645\u0627\u0647" : "\u06F1 \u0645\u0627\u0647"})\u060C \u0641\u0642\u0637 ${availableSessions} \u0646\u0634\u0633\u062A \u0645\u0639\u0627\u0645\u0644\u0627\u062A\u06CC \u0648\u0627\u0642\u0639\u06CC/\u0630\u062E\u06CC\u0631\u0647\u200C\u0634\u062F\u0647 \u0627\u0632 ${earliestDate} \u062A\u0627 ${latestDate} \u0645\u0648\u062C\u0648\u062F \u0627\u0633\u062A\u061B \u062F\u0627\u062F\u0647\u200C\u0627\u06CC \u062A\u0648\u0644\u06CC\u062F \u06CC\u0627 \u0634\u0628\u06CC\u0647\u200C\u0633\u0627\u0632\u06CC \u0646\u0634\u062F\u0647 \u0627\u0633\u062A.`;
+      missingHistoryNoteFa = `\u0628\u0631\u0627\u06CC \u0628\u0627\u0632\u0647 \u0627\u0646\u062A\u062E\u0627\u0628\u06CC (${rangeLabelsFa[range]})\u060C \u0641\u0642\u0637 ${availableSessions} \u0646\u0634\u0633\u062A \u0645\u0639\u0627\u0645\u0644\u0627\u062A\u06CC \u0630\u062E\u06CC\u0631\u0647\u200C\u0634\u062F\u0647 \u0627\u0632 ${earliestDate} \u062A\u0627 ${latestDate} \u0645\u0648\u062C\u0648\u062F \u0627\u0633\u062A\u061B \u062F\u0627\u062F\u0647\u200C\u0627\u06CC \u062A\u0648\u0644\u06CC\u062F \u06CC\u0627 \u0634\u0628\u06CC\u0647\u200C\u0633\u0627\u0632\u06CC \u0646\u0634\u062F\u0647 \u0627\u0633\u062A.`;
+    } else if (aggregated) {
+      missingHistoryNoteFa = `\u0628\u0631\u0627\u06CC \u0646\u0645\u0627\u06CC\u0634 \u0631\u0648\u0627\u0646 \u0628\u0627\u0632\u0647 \u0637\u0648\u0644\u0627\u0646\u06CC\u060C ${rawBarCount} \u06A9\u0646\u062F\u0644 \u0631\u0648\u0632\u0627\u0646\u0647 \u0628\u0647 ${barsSlice.length} \u06A9\u0646\u062F\u0644 \u0647\u0641\u062A\u06AF\u06CC \u062A\u062C\u0645\u06CC\u0639 \u0634\u062F\u0647\u200C\u0627\u0646\u062F.`;
     }
     let periodReturnPct = null;
     let maxPrice = null;
@@ -3333,6 +3757,11 @@ async function startServer() {
         avg_volume: avgVolume,
         total_volume: totalVolume,
         missing_history_note_fa: missingHistoryNoteFa,
+        available_ranges: availableRanges,
+        aggregated,
+        aggregation_interval: aggregationInterval,
+        raw_bar_count: rawBarCount,
+        displayed_bar_count: barsSlice.length,
         bars: barsSlice
       })
     );

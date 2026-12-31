@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/core.test.ts tests/portfolio.test.ts tests/backtest.test.ts"
+    "test": "tsx --test tests/core.test.ts tests/portfolio.test.ts tests/backtest.test.ts tests/alternatives.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

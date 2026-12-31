@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api, type HistoryPayload } from '../api/client.ts';
 import type {
+  HistoryRange,
   Instrument,
   MarketEvent,
   ResponseMeta,
@@ -23,6 +24,7 @@ import {
 } from '../lib/format.ts';
 import { PriceChart } from '../components/PriceChart.tsx';
 import { ScoreHistoryChart } from '../components/ScoreHistoryChart.tsx';
+import { TimeframeSelector } from '../components/TimeframeSelector.tsx';
 import { ChangeDisplay, ConfidenceText, ErrorState, LoadingSkeleton, RiskText } from '../components/States.tsx';
 import { AlertTriangle, ArrowRight, ExternalLink, History, RefreshCw, Scale } from 'lucide-react';
 
@@ -51,7 +53,7 @@ export function StockDetailPage({
   const [history, setHistory] = useState<HistoryPayload | null>(null);
   const [meta, setMeta] = useState<ResponseMeta | null>(null);
 
-  const [range, setRange] = useState<'3m' | '6m' | '1y'>('6m');
+  const [range, setRange] = useState<HistoryRange>('6m');
   const [adjusted, setAdjusted] = useState(true);
   const [basis, setBasis] = useState<ReturnBasis>('nominal');
 
@@ -232,27 +234,15 @@ export function StockDetailPage({
       <section className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div className="flex flex-wrap items-center gap-2">
-            {/* Range segmented control */}
-            <div className="inline-flex rounded-md bg-[var(--bg-subtle)] p-0.5">
-              {([
-                ['3m', '۳ ماه'],
-                ['6m', '۶ ماه'],
-                ['1y', '۱ سال'],
-              ] as const).map(([val, label]) => (
-                <button
-                  key={val}
-                  type="button"
-                  onClick={() => setRange(val)}
-                  className={`px-3 py-1 text-xs font-medium rounded transition-colors cursor-pointer whitespace-nowrap ${
-                    range === val
-                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            {/* Range selector (1d..10y + ALL) */}
+            <TimeframeSelector
+              value={range}
+              onChange={setRange}
+              availableRanges={history?.available_ranges}
+              availableSessions={history?.available_sessions}
+              earliestDate={history?.earliest_date}
+              latestDate={history?.latest_date}
+            />
 
             {/* Adjusted vs raw */}
             <div className="inline-flex rounded-md bg-[var(--bg-subtle)] p-0.5">
@@ -303,6 +293,12 @@ export function StockDetailPage({
             ))}
           </div>
         </div>
+
+        {history?.missing_history_note_fa && (
+          <p className="mb-3 text-xs text-[var(--text-secondary)] bg-[var(--bg-subtle)] border border-[var(--border-hairline)] rounded-md px-3 py-2">
+            {history.missing_history_note_fa}
+          </p>
+        )}
 
         {history?.basis_note_fa && (
           <p className="mb-3 text-xs text-[var(--warn-text)] bg-[var(--warn-bg)] border border-[var(--warn-border)] rounded-md px-3 py-2">

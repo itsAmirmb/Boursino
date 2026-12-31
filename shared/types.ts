@@ -546,6 +546,77 @@ export interface BacktestPositionResult {
   sector_rank: number;
 }
 
+export type HistoryRange =
+  | '1d'
+  | '1w'
+  | '1m'
+  | '3m'
+  | '6m'
+  | '1y'
+  | '2y'
+  | '3y'
+  | '5y'
+  | '10y'
+  | 'all';
+
+export interface HistoryRangeAvailability {
+  range: HistoryRange;
+  required_sessions: number;
+  available: boolean;
+}
+
+export type AlternativeAssetKey =
+  | 'usd_open'
+  | 'gold_ayar'
+  | 'gold_18k_gram'
+  | 'gold_coin_emami'
+  | 'btc_toman';
+
+export interface AlternativeAssetPoint {
+  date: string;
+  value_toman: number;
+  return_pct: number;
+  drawdown_pct: number;
+}
+
+export interface AlternativeAssetBenchmark {
+  key: AlternativeAssetKey;
+  series_id: string;
+  title_fa: string;
+  category: 'currency' | 'gold' | 'crypto';
+  status: 'available' | 'unavailable';
+  unavailable_reason_fa: string | null;
+
+  // Provenance & transparency
+  source: string | null;
+  data_mode: DataMode;
+  pricing_route_fa: string;
+  unit_label_fa: string;
+  latest_available_date: string | null;
+
+  // Fees & execution policy
+  buy_fee_rate_pct: number;
+  sell_fee_rate_pct: number;
+  fee_note_fa: string;
+
+  // Simulation numbers (null when unavailable)
+  initial_capital_toman: number;
+  entry_date: string | null;
+  exit_date: string | null;
+  entry_price_toman: number | null;
+  exit_price_toman: number | null;
+  initial_quantity: number | null;
+  final_quantity: number | null;
+  buy_fee_toman: number | null;
+  estimated_sell_fee_toman: number | null;
+  final_value_toman: number | null; // gross mark-to-market in Toman
+  final_net_value_toman: number | null; // after estimated sell fee
+  pnl_toman: number | null;
+  return_pct: number | null;
+  max_drawdown_pct: number | null;
+  curve: AlternativeAssetPoint[];
+}
+
 export interface BacktestRunResult {
   id: string;
   created_at: string;
@@ -594,6 +665,10 @@ export interface BacktestRunResult {
   portfolio_snapshot: PortfolioBuildResult;
   positions: BacktestPositionResult[];
   equity_curve: BacktestEquityPoint[];
+
+  // Alternative investment benchmarks (USD, Gold instruments, Bitcoin)
+  alternative_benchmarks?: AlternativeAssetBenchmark[];
+  comparison_insights_fa?: string[];
 }
 
 export interface BacktestSummaryRecord {
@@ -609,5 +684,3 @@ export interface BacktestSummaryRecord {
   position_count: number;
   data_mode: DataMode;
 }
-
-

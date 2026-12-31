@@ -10,6 +10,7 @@ import {
   toPersianDigits,
 } from '../lib/format.ts';
 import { DrawdownChart, EquityCurveChart } from '../components/BacktestCharts.tsx';
+import { AlternativeComparisonSection } from '../components/AlternativeComparisonSection.tsx';
 import { ChangeDisplay, ErrorState, LoadingSkeleton } from '../components/States.tsx';
 import {
   AlertTriangle,
@@ -403,6 +404,13 @@ export function BacktestPage({ isDark, onNavigate }: BacktestPageProps) {
               <DrawdownChart curve={result.equity_curve} isDark={isDark} />
             </div>
           </section>
+
+          {/* 2b. Alternative Investment Comparison (USD, Gold instruments, Bitcoin) */}
+          <AlternativeComparisonSection
+            result={result}
+            isDark={isDark}
+            onNavigate={onNavigate}
+          />
 
           {/* 3. Risk Metrics & Sector Allocation */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

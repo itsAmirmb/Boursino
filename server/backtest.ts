@@ -6,10 +6,13 @@ import type {
   BacktestStrategyConfig,
   DailyBar,
   DataMode,
+  EconomicObservation,
+  EconomicSeriesMeta,
   Instrument,
   Snapshot,
 } from '../shared/types.ts';
 import { adjustBars } from './adjust.ts';
+import { evaluateAlternativeBenchmarks, generateComparisonInsightsFa } from './alternativeBenchmarks.ts';
 import { computeCleanDailyReturns, sampleStdDev } from './analytics.ts';
 import { getConfigHash, SCORING_CONFIG } from './config.ts';
 import { buildBalancedPortfolio, PORTFOLIO_RULES } from './portfolio.ts';
@@ -31,6 +34,8 @@ export interface HistoricalDataProvider {
   getBars(insCode: string): DailyBar[];
   getMarketDates(): string[];
   getDataMode(): DataMode;
+  getObservations?(): EconomicObservation[];
+  getSeriesMeta?(): EconomicSeriesMeta[];
 }
 
 /**
@@ -413,6 +418,23 @@ export function runBacktest(
     );
   }
 
+  const altObservations = provider.getObservations ? provider.getObservations() : [];
+  const altMeta = provider.getSeriesMeta ? provider.getSeriesMeta() : [];
+  const alternativeBenchmarks = evaluateAlternativeBenchmarks({
+    observations: altObservations,
+    seriesMeta: altMeta,
+    simDates,
+    initialCapitalToman,
+    constructionDate: actualConstructionDate,
+    evaluationDate: actualEvaluationDate,
+    dataMode: provider.getDataMode(),
+  });
+  const comparisonInsightsFa = generateComparisonInsightsFa({
+    portfolioReturnPct: Number(totalReturnPct.toFixed(2)),
+    portfolioMaxDdPct: Number(maxDrawdownPct.toFixed(2)),
+    alternatives: alternativeBenchmarks,
+  });
+
   return {
     id: `bt-${crypto.randomUUID().slice(0, 8)}`,
     created_at: new Date().toISOString(),
@@ -456,5 +478,8 @@ export function runBacktest(
     portfolio_snapshot: snapshot,
     positions,
     equity_curve: equityCurve,
+
+    alternative_benchmarks: alternativeBenchmarks,
+    comparison_insights_fa: comparisonInsightsFa,
   };
 }
