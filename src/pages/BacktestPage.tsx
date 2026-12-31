@@ -410,6 +410,20 @@ export function BacktestPage({ isDark, onNavigate }: BacktestPageProps) {
             result={result}
             isDark={isDark}
             onNavigate={onNavigate}
+            onAssetsRefreshed={() => {
+              void api
+                .runBacktest({
+                  initial_capital_toman: result.initial_capital_toman,
+                  construction_date: result.actual_construction_date,
+                  evaluation_date: result.actual_evaluation_date,
+                  strategy: result.config,
+                })
+                .then((r) => {
+                  setResult(r.data);
+                  return refreshList();
+                })
+                .catch(() => {});
+            }}
           />
 
           {/* 3. Risk Metrics & Sector Allocation */}

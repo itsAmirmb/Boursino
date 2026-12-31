@@ -227,7 +227,7 @@ export default function App() {
             onToggleCompare={toggleCompare}
           />
         )}
-        {pathname === '/economy' && <EconomyPage />}
+        {pathname === '/economy' && <EconomyPage isDark={isDark} />}
         {pathname === '/portfolio' && <PortfolioPage onNavigate={navigate} />}
         {pathname === '/backtest' && <BacktestPage isDark={isDark} onNavigate={navigate} />}
         {pathname === '/compare' && (

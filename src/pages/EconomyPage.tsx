@@ -11,13 +11,18 @@ import {
   toPersianDigits,
 } from '../lib/format.ts';
 import { ChangeDisplay, ErrorState, LoadingSkeleton } from '../components/States.tsx';
+import { AssetPriceChartsSection } from '../components/AssetPriceChartsSection.tsx';
 import { ExternalLink, Upload, Plus } from 'lucide-react';
 
 const SAMPLE_CPI_CSV = `observed_date,published_at,value,source,revision_note
 2026-10-22,2026-12-28,346.9,SCI-Import,بازنگری آزمایشی جدید (نسخه قبلی حفظ می‌شود)
 2026-12-21,2027-01-19,375.4,SCI-Import,داده جدید ماهانه`;
 
-export function EconomyPage() {
+interface EconomyPageProps {
+  isDark?: boolean;
+}
+
+export function EconomyPage({ isDark = false }: EconomyPageProps) {
   const [context, setContext] = useState<MarketContextPayload | null>(null);
   const [seriesList, setSeriesList] = useState<EconomicSeriesMeta[]>([]);
   const [selectedSeriesId, setSelectedSeriesId] = useState('cpi_index');
@@ -139,8 +144,13 @@ export function EconomyPage() {
         <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5">
           <div className="text-xs text-[var(--text-muted)]">دلار بازار آزاد</div>
           <div className="mt-1.5 text-2xl font-bold text-[var(--text-primary)] num-fa">
-            {context.usd_open ? formatPriceRial(context.usd_open.value) : 'ناموجود'}
+            {context.usd_open ? `${formatIntegerFa(Math.round(context.usd_open.value / 10))} تومان` : 'ناموجود'}
           </div>
+          {context.usd_open && (
+            <div className="text-[11px] text-[var(--text-muted)] num-fa mt-0.5">
+              معادل ریالی: {formatPriceRial(context.usd_open.value)}
+            </div>
+          )}
           {context.usd_open && (
             <div className="mt-2 space-y-1 text-xs text-[var(--text-secondary)]">
               <div className="flex justify-between">
@@ -198,6 +208,9 @@ export function EconomyPage() {
           </div>
         </div>
       </section>
+
+      {/* Live Charts: USD, 18K Gold, Emami Coin, Ayar Gold ETF & Bitcoin */}
+      <AssetPriceChartsSection isDark={isDark} onSynced={() => void loadAll()} />
 
       {/* Cross-market Comparison: Equities vs Gold vs USD (ECO-FR-03, 04, 07) */}
       <section className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">

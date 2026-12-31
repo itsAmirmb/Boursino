@@ -208,14 +208,19 @@ export function evaluateAlternativeBenchmarks(params: {
 
   for (const spec of ALTERNATIVE_ASSET_SPECS) {
     const meta = metaById.get(spec.seriesId);
-    const sourceLabel = meta?.source ?? null;
+    const usdMeta = metaById.get('usd_open');
+    const sourceLabel = spec.needsUsdConversion && meta?.source
+      ? `${meta.source} × ${usdMeta?.source || 'usd_open'}`
+      : (meta?.source ?? null);
+    const isLive = Boolean(meta?.source?.includes('(live)'));
+    const assetDataMode: DataMode = isLive ? 'real' : dataMode;
 
     // Strictly build point-in-time series capped at evaluationDate (no future leakage!)
     const tomanSeries = buildTomanSeries(spec, observations, evaluationDate);
 
     if (tomanSeries.length === 0) {
       results.push(
-        makeUnavailable(spec, initialCapitalToman, dataMode, sourceLabel, spec.unavailableHintFa),
+        makeUnavailable(spec, initialCapitalToman, assetDataMode, sourceLabel, spec.unavailableHintFa),
       );
       continue;
     }
@@ -292,7 +297,7 @@ export function evaluateAlternativeBenchmarks(params: {
       status: 'available',
       unavailable_reason_fa: null,
       source: sourceLabel,
-      data_mode: dataMode,
+      data_mode: assetDataMode,
       pricing_route_fa: spec.pricingRouteFa,
       unit_label_fa: spec.unitLabelFa,
       latest_available_date: exitPt.date,

@@ -113,7 +113,7 @@ export class BoursinoStore {
       }
       const overlay: PersistedOverlay = {
         events: this.events,
-        customObservations: this.observations.filter((o) => !o.source.startsWith('fixture:')),
+        customObservations: this.observations.filter((o) => !o.source.startsWith('fixture:')).slice(-3000),
         quarantine: this.quarantine,
         syncRuns: this.syncRuns.slice(-20),
         backtests: this.backtests.slice(0, 25),
@@ -150,6 +150,28 @@ export class BoursinoStore {
       this.saveOverlay();
     }
     return { added, skippedDuplicates };
+  }
+
+  public replaceSeriesObservations(
+    seriesId: string,
+    newObs: EconomicObservation[],
+    sourceLabel: string,
+  ): void {
+    if (newObs.length === 0) return;
+    // Remove old fixture or prior live-fetched rows for this series while preserving manual CSV imports
+    this.observations = this.observations.filter((o) => {
+      if (o.series_id !== seriesId) return true;
+      const isAuto = o.source.startsWith('fixture:') || o.source.endsWith('(live)');
+      return !isAuto;
+    });
+    this.observations.push(...newObs);
+    const meta = this.seriesMeta.find((m) => m.id === seriesId);
+    if (meta) {
+      meta.source = sourceLabel;
+      meta.freshness = 'end_of_day';
+    }
+    this.refreshSeriesMetaFromObservations();
+    this.saveOverlay();
   }
 
   public refreshSeriesMetaFromObservations(): void {

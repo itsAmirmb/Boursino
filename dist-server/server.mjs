@@ -1742,11 +1742,14 @@ function evaluateAlternativeBenchmarks(params) {
   const results = [];
   for (const spec of ALTERNATIVE_ASSET_SPECS) {
     const meta = metaById.get(spec.seriesId);
-    const sourceLabel = meta?.source ?? null;
+    const usdMeta = metaById.get("usd_open");
+    const sourceLabel = spec.needsUsdConversion && meta?.source ? `${meta.source} \xD7 ${usdMeta?.source || "usd_open"}` : meta?.source ?? null;
+    const isLive = Boolean(meta?.source?.includes("(live)"));
+    const assetDataMode = isLive ? "real" : dataMode;
     const tomanSeries = buildTomanSeries(spec, observations, evaluationDate);
     if (tomanSeries.length === 0) {
       results.push(
-        makeUnavailable(spec, initialCapitalToman, dataMode, sourceLabel, spec.unavailableHintFa)
+        makeUnavailable(spec, initialCapitalToman, assetDataMode, sourceLabel, spec.unavailableHintFa)
       );
       continue;
     }
@@ -1812,7 +1815,7 @@ function evaluateAlternativeBenchmarks(params) {
       status: "available",
       unavailable_reason_fa: null,
       source: sourceLabel,
-      data_mode: dataMode,
+      data_mode: assetDataMode,
       pricing_route_fa: spec.pricingRouteFa,
       unit_label_fa: spec.unitLabelFa,
       latest_available_date: exitPt.date,
@@ -2232,6 +2235,229 @@ function runBacktest(provider, params) {
     equity_curve: equityCurve,
     alternative_benchmarks: alternativeBenchmarks,
     comparison_insights_fa: comparisonInsightsFa
+  };
+}
+
+// server/liveAssets.ts
+var TGJU_URL_BY_SLUG = {
+  price_dollar_rl: "https://api.tgju.org/v1/market/indicator/summary-table-data/price_dollar_rl",
+  geram18: "https://api.tgju.org/v1/market/indicator/summary-table-data/geram18",
+  sekee: "https://api.tgju.org/v1/market/indicator/summary-table-data/sekee"
+};
+var SERIES_ID_BY_SLUG = {
+  price_dollar_rl: "usd_open",
+  geram18: "gold_18k_gram",
+  sekee: "gold_coin_emami"
+};
+var REQUEST_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (compatible; Boursino/1.0)",
+  Accept: "application/json"
+};
+function parsePositiveNumber(raw) {
+  if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? raw : null;
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/[,\s٬،]/g, "").trim();
+  const num = Number(cleaned);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+function normalizeIsoDate(raw) {
+  if (typeof raw !== "string") return null;
+  const m = raw.trim().match(/^(\d{4})[/-](\d{2})[/-](\d{2})$/);
+  if (!m) return null;
+  return `${m[1]}-${m[2]}-${m[3]}`;
+}
+function dedupeAndSort(obs, maxRows = 600) {
+  const byDate = /* @__PURE__ */ new Map();
+  for (const o of obs) {
+    byDate.set(o.observed_date, o);
+  }
+  return [...byDate.values()].sort((a, b) => a.observed_date.localeCompare(b.observed_date)).slice(-maxRows);
+}
+async function fetchTgjuSeries(slug, length = 450) {
+  const baseUrl = TGJU_URL_BY_SLUG[slug];
+  const seriesId = SERIES_ID_BY_SLUG[slug];
+  const url = `${baseUrl}?start=0&length=${Math.max(10, Math.min(800, Math.floor(length)))}`;
+  const res = await fetch(url, {
+    headers: REQUEST_HEADERS,
+    signal: AbortSignal.timeout(9e3)
+  });
+  if (!res.ok) {
+    throw new Error(`TGJU ${slug} HTTP ${res.status}`);
+  }
+  const body = await res.json();
+  if (!Array.isArray(body.data) || body.data.length === 0) {
+    throw new Error(`TGJU ${slug} returned empty data`);
+  }
+  const fetchedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const parsed = [];
+  for (const row of body.data) {
+    if (!Array.isArray(row) || row.length < 7) continue;
+    const close = parsePositiveNumber(row[3]);
+    const isoDate = normalizeIsoDate(row[6]);
+    if (!close || !isoDate) continue;
+    parsed.push({
+      series_id: seriesId,
+      observed_date: isoDate,
+      published_at: isoDate,
+      fetched_at: fetchedAt,
+      value: Math.round(close),
+      source: "tgju.org (live)"
+    });
+  }
+  const observations = dedupeAndSort(parsed);
+  if (observations.length < 10) {
+    throw new Error(`TGJU ${slug} parsed insufficient valid rows (${observations.length})`);
+  }
+  return { seriesId, source: "tgju.org (live)", observations };
+}
+async function fetchBtcUsdDaily() {
+  const fetchedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const errors = [];
+  try {
+    const res = await fetch("https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=86400", {
+      headers: REQUEST_HEADERS,
+      signal: AbortSignal.timeout(9e3)
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const rows = await res.json();
+    if (!Array.isArray(rows) || rows.length < 10) throw new Error("empty candles");
+    const parsed = [];
+    for (const r of rows) {
+      if (!Array.isArray(r) || r.length < 5) continue;
+      const tsSec = Number(r[0]);
+      const close = parsePositiveNumber(r[4]);
+      if (!Number.isFinite(tsSec) || !close) continue;
+      const isoDate = new Date(tsSec * 1e3).toISOString().slice(0, 10);
+      parsed.push({
+        series_id: "btc_usd",
+        observed_date: isoDate,
+        published_at: isoDate,
+        fetched_at: fetchedAt,
+        value: Number(close.toFixed(2)),
+        source: "coinbase.com (live)"
+      });
+    }
+    const observations = dedupeAndSort(parsed);
+    if (observations.length >= 10) {
+      return { seriesId: "btc_usd", source: "coinbase.com (live)", observations };
+    }
+    throw new Error(`insufficient rows (${observations.length})`);
+  } catch (e) {
+    errors.push(`coinbase: ${e instanceof Error ? e.message : "failed"}`);
+  }
+  try {
+    const res = await fetch(
+      "https://api.coingecko.com/api/v3/coins/bitcoin/market_chart?vs_currency=usd&days=365&interval=daily",
+      { headers: REQUEST_HEADERS, signal: AbortSignal.timeout(9e3) }
+    );
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = await res.json();
+    if (!Array.isArray(body.prices) || body.prices.length < 10) throw new Error("empty prices");
+    const parsed = [];
+    for (const r of body.prices) {
+      if (!Array.isArray(r) || r.length < 2) continue;
+      const tsMs = Number(r[0]);
+      const price = parsePositiveNumber(r[1]);
+      if (!Number.isFinite(tsMs) || !price) continue;
+      const isoDate = new Date(tsMs).toISOString().slice(0, 10);
+      parsed.push({
+        series_id: "btc_usd",
+        observed_date: isoDate,
+        published_at: isoDate,
+        fetched_at: fetchedAt,
+        value: Number(price.toFixed(2)),
+        source: "coingecko.com (live)"
+      });
+    }
+    const observations = dedupeAndSort(parsed);
+    if (observations.length >= 10) {
+      return { seriesId: "btc_usd", source: "coingecko.com (live)", observations };
+    }
+    throw new Error(`insufficient rows (${observations.length})`);
+  } catch (e) {
+    errors.push(`coingecko: ${e instanceof Error ? e.message : "failed"}`);
+  }
+  try {
+    const res = await fetch("https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1440", {
+      headers: REQUEST_HEADERS,
+      signal: AbortSignal.timeout(9e3)
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = await res.json();
+    const rows = body.result?.XXBTZUSD;
+    if (!Array.isArray(rows) || rows.length < 10) throw new Error("empty candles");
+    const parsed = [];
+    for (const r of rows) {
+      if (!Array.isArray(r) || r.length < 5) continue;
+      const tsSec = Number(r[0]);
+      const close = parsePositiveNumber(r[4]);
+      if (!Number.isFinite(tsSec) || !close) continue;
+      const isoDate = new Date(tsSec * 1e3).toISOString().slice(0, 10);
+      parsed.push({
+        series_id: "btc_usd",
+        observed_date: isoDate,
+        published_at: isoDate,
+        fetched_at: fetchedAt,
+        value: Number(close.toFixed(2)),
+        source: "kraken.com (live)"
+      });
+    }
+    const observations = dedupeAndSort(parsed);
+    if (observations.length >= 10) {
+      return { seriesId: "btc_usd", source: "kraken.com (live)", observations };
+    }
+    throw new Error(`insufficient rows (${observations.length})`);
+  } catch (e) {
+    errors.push(`kraken: ${e instanceof Error ? e.message : "failed"}`);
+  }
+  throw new Error(`All BTC/USD sources failed (${errors.join("; ")})`);
+}
+async function fetchAllLiveAlternativeAssets() {
+  const jobs = [
+    { id: "usd_open", run: () => fetchTgjuSeries("price_dollar_rl", 450) },
+    { id: "gold_18k_gram", run: () => fetchTgjuSeries("geram18", 450) },
+    { id: "gold_coin_emami", run: () => fetchTgjuSeries("sekee", 450) },
+    { id: "btc_usd", run: () => fetchBtcUsdDaily() }
+  ];
+  const settled = await Promise.allSettled(jobs.map((j) => j.run()));
+  const items = [];
+  const summary = [];
+  let okCount = 0;
+  let failedCount = 0;
+  settled.forEach((res, idx) => {
+    const id = jobs[idx].id;
+    if (res.status === "fulfilled") {
+      const { seriesId, source, observations } = res.value;
+      const last = observations[observations.length - 1];
+      items.push({ seriesId, source, observations });
+      summary.push({
+        series_id: seriesId,
+        ok: true,
+        source,
+        count: observations.length,
+        latest_date: last?.observed_date ?? null,
+        latest_value: last?.value ?? null
+      });
+      okCount++;
+    } else {
+      failedCount++;
+      summary.push({
+        series_id: id,
+        ok: false,
+        source: null,
+        count: 0,
+        latest_date: null,
+        latest_value: null,
+        error: res.reason instanceof Error ? res.reason.message : "fetch failed"
+      });
+    }
+  });
+  return {
+    synced_at: (/* @__PURE__ */ new Date()).toISOString(),
+    ok_count: okCount,
+    failed_count: failedCount,
+    items,
+    summary
   };
 }
 
@@ -2773,7 +2999,7 @@ var BoursinoStore = class {
       }
       const overlay = {
         events: this.events,
-        customObservations: this.observations.filter((o) => !o.source.startsWith("fixture:")),
+        customObservations: this.observations.filter((o) => !o.source.startsWith("fixture:")).slice(-3e3),
         quarantine: this.quarantine,
         syncRuns: this.syncRuns.slice(-20),
         backtests: this.backtests.slice(0, 25)
@@ -2802,6 +3028,22 @@ var BoursinoStore = class {
       this.saveOverlay();
     }
     return { added, skippedDuplicates };
+  }
+  replaceSeriesObservations(seriesId, newObs, sourceLabel) {
+    if (newObs.length === 0) return;
+    this.observations = this.observations.filter((o) => {
+      if (o.series_id !== seriesId) return true;
+      const isAuto = o.source.startsWith("fixture:") || o.source.endsWith("(live)");
+      return !isAuto;
+    });
+    this.observations.push(...newObs);
+    const meta = this.seriesMeta.find((m) => m.id === seriesId);
+    if (meta) {
+      meta.source = sourceLabel;
+      meta.freshness = "end_of_day";
+    }
+    this.refreshSeriesMetaFromObservations();
+    this.saveOverlay();
   }
   refreshSeriesMetaFromObservations() {
     for (const meta of this.seriesMeta) {
@@ -3936,6 +4178,118 @@ async function startServer() {
     });
     res.json(envelope({ meta, observations: rows }));
   });
+  app.get("/api/economy/asset-charts", (req, res) => {
+    const qSchema = z.object({
+      range: z.enum(["1w", "1m", "3m", "6m", "1y", "all"]).optional().default("6m")
+    });
+    const parsed = qSchema.safeParse(req.query);
+    if (!parsed.success) {
+      sendError(res, 400, "INVALID_QUERY", "\u0628\u0627\u0632\u0647 \u0632\u0645\u0627\u0646\u06CC \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.");
+      return;
+    }
+    const daysMap = { "1w": 7, "1m": 30, "3m": 90, "6m": 180, "1y": 365, all: 9999 };
+    const limitDays = daysMap[parsed.data.range];
+    const latestBySeries = (seriesId) => {
+      const m = /* @__PURE__ */ new Map();
+      const rows = store.observations.filter((o) => o.series_id === seriesId && Number.isFinite(o.value) && o.value > 0).sort((a, b) => {
+        if (a.observed_date !== b.observed_date) return a.observed_date.localeCompare(b.observed_date);
+        return a.published_at.localeCompare(b.published_at);
+      });
+      for (const r of rows) m.set(r.observed_date, r.value);
+      return [...m.entries()].map(([date, value]) => ({ date, value }));
+    };
+    const cutoffFor = (pts) => {
+      if (parsed.data.range === "all" || pts.length === 0) return pts;
+      const lastDate = /* @__PURE__ */ new Date(`${pts[pts.length - 1].date}T12:00:00Z`);
+      lastDate.setUTCDate(lastDate.getUTCDate() - limitDays);
+      const cut = lastDate.toISOString().slice(0, 10);
+      return pts.filter((p) => p.date >= cut);
+    };
+    const buildCard = (id, titleFa, unitFa, rawPts, divideBy10) => {
+      const meta = store.seriesMeta.find((s) => s.id === id);
+      const converted = rawPts.map((p) => ({
+        date: p.date,
+        value: divideBy10 ? Number((p.value / 10).toFixed(1)) : Number(p.value.toFixed(2))
+      }));
+      const sliced = cutoffFor(converted);
+      const first = sliced[0];
+      const last = sliced[sliced.length - 1];
+      const changePct = first && last && first.value > 0 ? Number(((last.value - first.value) / first.value * 100).toFixed(2)) : null;
+      return {
+        id,
+        title_fa: titleFa,
+        unit_fa: unitFa,
+        source: meta?.source ?? "\u2014",
+        is_live: Boolean(meta?.source?.includes("(live)")),
+        latest_date: last?.date ?? null,
+        latest_value: last?.value ?? null,
+        change_pct: changePct,
+        points: sliced
+      };
+    };
+    const usdPts = latestBySeries("usd_open");
+    const g18Pts = latestBySeries("gold_18k_gram");
+    const coinPts = latestBySeries("gold_coin_emami");
+    const ayarPts = latestBySeries("gold_ayar");
+    const btcUsdPts = latestBySeries("btc_usd");
+    const btcTomanPts = [];
+    for (const bp of btcUsdPts) {
+      let fx = null;
+      for (const up of usdPts) {
+        if (up.date <= bp.date) fx = up.value;
+        else break;
+      }
+      if (fx !== null) {
+        btcTomanPts.push({ date: bp.date, value: Math.round(bp.value * fx / 10) });
+      }
+    }
+    const btcMeta = store.seriesMeta.find((s) => s.id === "btc_usd");
+    const usdMeta = store.seriesMeta.find((s) => s.id === "usd_open");
+    const btcTomanSliced = cutoffFor(btcTomanPts);
+    const btcFirst = btcTomanSliced[0];
+    const btcLast = btcTomanSliced[btcTomanSliced.length - 1];
+    const btcUsdSliced = cutoffFor(btcUsdPts);
+    const btcUsdLast = btcUsdSliced[btcUsdSliced.length - 1];
+    res.json(
+      envelope({
+        range: parsed.data.range,
+        assets: [
+          buildCard("usd_open", "\u062F\u0644\u0627\u0631 \u0622\u0632\u0627\u062F \u0622\u0645\u0631\u06CC\u06A9\u0627", "\u062A\u0648\u0645\u0627\u0646", usdPts, true),
+          buildCard("gold_18k_gram", "\u0637\u0644\u0627\u06CC \u06F1\u06F8 \u0639\u06CC\u0627\u0631 (\u0647\u0631 \u06AF\u0631\u0645)", "\u062A\u0648\u0645\u0627\u0646", g18Pts, true),
+          buildCard("gold_coin_emami", "\u0633\u06A9\u0647 \u0627\u0645\u0627\u0645\u06CC", "\u062A\u0648\u0645\u0627\u0646", coinPts, true),
+          buildCard("gold_ayar", "\u0635\u0646\u062F\u0648\u0642 \u0637\u0644\u0627\u06CC \u0639\u06CC\u0627\u0631", "\u062A\u0648\u0645\u0627\u0646", ayarPts, true),
+          {
+            id: "btc_toman",
+            title_fa: "\u0628\u06CC\u062A\u200C\u06A9\u0648\u06CC\u0646 (BTC)",
+            unit_fa: "\u062A\u0648\u0645\u0627\u0646",
+            source: `${btcMeta?.source ?? "\u2014"} \xD7 ${usdMeta?.source ?? "usd_open"}`,
+            is_live: Boolean(btcMeta?.source?.includes("(live)")),
+            latest_date: btcLast?.date ?? null,
+            latest_value: btcLast?.value ?? null,
+            latest_usd_value: btcUsdLast?.value ?? null,
+            change_pct: btcFirst && btcLast && btcFirst.value > 0 ? Number(((btcLast.value - btcFirst.value) / btcFirst.value * 100).toFixed(2)) : null,
+            points: btcTomanSliced,
+            usd_points: btcUsdSliced
+          }
+        ]
+      })
+    );
+  });
+  app.post("/api/economy/sync", requireBoursinoHeader, async (_req, res) => {
+    const batch = await fetchAllLiveAlternativeAssets();
+    for (const item of batch.items) {
+      store.replaceSeriesObservations(item.seriesId, item.observations, item.source);
+    }
+    res.json(
+      envelope({
+        synced_at: batch.synced_at,
+        ok_count: batch.ok_count,
+        failed_count: batch.failed_count,
+        summary: batch.summary,
+        message_fa: batch.ok_count > 0 ? `${batch.ok_count} \u0633\u0631\u06CC \u0632\u0646\u062F\u0647 (\u062F\u0644\u0627\u0631\u060C \u0637\u0644\u0627\u060C \u0633\u06A9\u0647 \u0648 \u0628\u06CC\u062A\u200C\u06A9\u0648\u06CC\u0646) \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC \u0634\u062F\u0646\u062F.` : "\u062F\u0631\u06CC\u0627\u0641\u062A \u062F\u0627\u062F\u0647 \u0632\u0646\u062F\u0647 \u0627\u0632 \u0645\u0646\u0627\u0628\u0639 \u062E\u0627\u0631\u062C\u06CC \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F\u061B \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0642\u0628\u0644\u06CC \u062D\u0641\u0638 \u0634\u062F\u0646\u062F."
+      })
+    );
+  });
   app.post("/api/economy/import", requireBoursinoHeader, (req, res) => {
     const bodySchema = z.object({
       series_id: z.string().min(2).max(40),
@@ -4060,21 +4414,31 @@ async function startServer() {
     } catch (err) {
       const code = err instanceof TsetmcFetchError ? err.code : "SOURCE_UNREACHABLE";
       const rawMsg = err instanceof Error ? err.message : "\u062E\u0637\u0627\u06CC \u0646\u0627\u0645\u0634\u062E\u0635 \u0634\u0628\u06A9\u0647";
+      let altOkCount = 0;
+      try {
+        const batch = await fetchAllLiveAlternativeAssets();
+        for (const item of batch.items) {
+          store.replaceSeriesObservations(item.seriesId, item.observations, item.source);
+        }
+        altOkCount = batch.ok_count;
+      } catch {
+      }
+      const altMsg = altOkCount > 0 ? ` \u062F\u0631 \u0647\u0645\u06CC\u0646 \u062D\u0627\u0644\u060C ${altOkCount} \u0633\u0631\u06CC \u0632\u0646\u062F\u0647 (\u062F\u0644\u0627\u0631\u060C \u0637\u0644\u0627\u06CC \u06F1\u06F8 \u0639\u06CC\u0627\u0631\u060C \u0633\u06A9\u0647 \u0627\u0645\u0627\u0645\u06CC \u0648 \u0628\u06CC\u062A\u200C\u06A9\u0648\u06CC\u0646) \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC \u0634\u062F\u0646\u062F.` : "";
       const run = {
         id: runId,
         started_at: startedAt,
         finished_at: (/* @__PURE__ */ new Date()).toISOString(),
         status: "failed",
-        ok_count: 0,
+        ok_count: altOkCount,
         failed_count: store.instruments.length,
         quarantined_count: store.quarantine.length,
-        source_reachable: false,
+        source_reachable: altOkCount > 0,
         error_code: code,
-        error_fa: `\u0627\u062A\u0635\u0627\u0644 \u0633\u0631\u0648\u0631 \u0628\u0647 cdn.tsetmc.com \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F (${rawMsg}). \u062D\u062A\u06CC \u0627\u06AF\u0631 \u0645\u0631\u0648\u0631\u06AF\u0631 \u0634\u0645\u0627 \u0628\u0627 \u0627\u06CC\u0646\u062A\u0631\u0646\u062A \u0627\u06CC\u0631\u0627\u0646 \u0645\u062A\u0635\u0644 \u0628\u0627\u0634\u062F\u060C \u0633\u0631\u0648\u0631 \u067E\u06CC\u0634\u200C\u0646\u0645\u0627\u06CC\u0634 \u0627\u0628\u0631\u06CC \u062E\u0627\u0631\u062C \u0627\u0632 \u0627\u06CC\u0631\u0627\u0646 \u0642\u0631\u0627\u0631 \u062F\u0627\u0631\u062F. \u0628\u0631\u0627\u06CC \u062F\u0631\u06CC\u0627\u0641\u062A \u0645\u0633\u062A\u0642\u06CC\u0645 \u0628\u0627 IP \u0627\u06CC\u0631\u0627\u0646\u060C \u067E\u0631\u0648\u0698\u0647 \u0631\u0627 \u0631\u0648\u06CC \u0633\u06CC\u0633\u062A\u0645 \u062E\u0648\u062F\u062A\u0627\u0646 \u0628\u0627 npm run dev \u0627\u062C\u0631\u0627 \u06A9\u0646\u06CC\u062F. \u062F\u0627\u062F\u0647\u200C\u0647\u0627\u06CC \u0642\u0628\u0644\u06CC \u0628\u062F\u0648\u0646 \u062A\u063A\u06CC\u06CC\u0631 \u062D\u0641\u0638 \u0634\u062F\u0646\u062F.`,
-        note_fa: "\u062F\u0627\u062F\u0647\u0654 \u062C\u0639\u0644\u06CC \u062A\u0648\u0644\u06CC\u062F \u0646\u0634\u062F \u0648 \u0631\u06A9\u0648\u0631\u062F \u062A\u06A9\u0631\u0627\u0631\u06CC \u0627\u0636\u0627\u0641\u0647 \u0646\u06AF\u0631\u062F\u06CC\u062F."
+        error_fa: `\u0627\u062A\u0635\u0627\u0644 \u0633\u0631\u0648\u0631 \u0628\u0647 cdn.tsetmc.com \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F (${rawMsg}). \u062D\u062A\u06CC \u0627\u06AF\u0631 \u0645\u0631\u0648\u0631\u06AF\u0631 \u0634\u0645\u0627 \u0628\u0627 \u0627\u06CC\u0646\u062A\u0631\u0646\u062A \u0627\u06CC\u0631\u0627\u0646 \u0645\u062A\u0635\u0644 \u0628\u0627\u0634\u062F\u060C \u0633\u0631\u0648\u0631 \u067E\u06CC\u0634\u200C\u0646\u0645\u0627\u06CC\u0634 \u0627\u0628\u0631\u06CC \u062E\u0627\u0631\u062C \u0627\u0632 \u0627\u06CC\u0631\u0627\u0646 \u0642\u0631\u0627\u0631 \u062F\u0627\u0631\u062F. \u0628\u0631\u0627\u06CC \u062F\u0631\u06CC\u0627\u0641\u062A \u0645\u0633\u062A\u0642\u06CC\u0645 \u0628\u0648\u0631\u0633 \u0628\u0627 IP \u0627\u06CC\u0631\u0627\u0646\u060C \u067E\u0631\u0648\u0698\u0647 \u0631\u0627 \u0631\u0648\u06CC \u0633\u06CC\u0633\u062A\u0645 \u062E\u0648\u062F\u062A\u0627\u0646 \u0628\u0627 npm run dev \u0627\u062C\u0631\u0627 \u06A9\u0646\u06CC\u062F.` + altMsg,
+        note_fa: altOkCount > 0 ? "\u0642\u06CC\u0645\u062A\u200C\u0647\u0627\u06CC \u062F\u0644\u0627\u0631\u060C \u0637\u0644\u0627\u060C \u0633\u06A9\u0647 \u0648 \u0628\u06CC\u062A\u200C\u06A9\u0648\u06CC\u0646 \u0627\u0632 \u0645\u0646\u0627\u0628\u0639 \u0632\u0646\u062F\u0647 \u062F\u0631\u06CC\u0627\u0641\u062A \u0634\u062F\u0646\u062F." : "\u062F\u0627\u062F\u0647\u0654 \u062C\u0639\u0644\u06CC \u062A\u0648\u0644\u06CC\u062F \u0646\u0634\u062F \u0648 \u0631\u06A9\u0648\u0631\u062F \u062A\u06A9\u0631\u0627\u0631\u06CC \u0627\u0636\u0627\u0641\u0647 \u0646\u06AF\u0631\u062F\u06CC\u062F."
       };
       store.addSyncRun(run);
-      res.status(202).json(envelope(run, { freshness: "stale" }));
+      res.status(202).json(envelope(run, { freshness: altOkCount > 0 ? "end_of_day" : "stale" }));
     }
   });
   app.get("/api/sync/:id", (req, res) => {
@@ -4250,6 +4614,19 @@ async function startServer() {
         config_hash: getConfigHash(SCORING_CONFIG)
       })
     );
+    fetchAllLiveAlternativeAssets().then((batch) => {
+      for (const item of batch.items) {
+        store.replaceSeriesObservations(item.seriesId, item.observations, item.source);
+      }
+      console.log(
+        JSON.stringify({
+          event: "boursino_live_assets_synced",
+          ok_count: batch.ok_count,
+          failed_count: batch.failed_count
+        })
+      );
+    }).catch(() => {
+    });
   });
 }
 startServer().catch((err) => {

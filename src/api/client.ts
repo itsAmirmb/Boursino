@@ -93,6 +93,25 @@ export interface BacktestListPayload {
   defaults: Required<BacktestStrategyConfig>;
 }
 
+export interface AssetChartItem {
+  id: string;
+  title_fa: string;
+  unit_fa: string;
+  source: string;
+  is_live: boolean;
+  latest_date: string | null;
+  latest_value: number | null;
+  latest_usd_value?: number | null;
+  change_pct: number | null;
+  points: { date: string; value: number }[];
+  usd_points?: { date: string; value: number }[];
+}
+
+export interface AssetChartsPayload {
+  range: '1w' | '1m' | '3m' | '6m' | '1y' | 'all';
+  assets: AssetChartItem[];
+}
+
 export interface RankingsPayload {
   total: number;
   page: number;
@@ -195,6 +214,18 @@ export const api = {
   deleteBacktest: (id: string) =>
     requestJson<{ deleted: boolean; id: string }>(`/api/backtests/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+      headers: MUTATION_HEADERS,
+    }),
+  getAssetCharts: (range: '1w' | '1m' | '3m' | '6m' | '1y' | 'all' = '6m') =>
+    requestJson<AssetChartsPayload>(`/api/economy/asset-charts?range=${range}`),
+  syncEconomyAssets: () =>
+    requestJson<{
+      synced_at: string;
+      ok_count: number;
+      failed_count: number;
+      message_fa: string;
+    }>('/api/economy/sync', {
+      method: 'POST',
       headers: MUTATION_HEADERS,
     }),
 };

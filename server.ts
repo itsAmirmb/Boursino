@@ -35,6 +35,7 @@ import { runSpecSelfTests } from './server/scoring.ts';
 import { filterAndQuarantineBars } from './server/quality.ts';
 import { buildBalancedPortfolio } from './server/portfolio.ts';
 import { DEFAULT_BACKTEST_CONFIG, runBacktest } from './server/backtest.ts';
+import { fetchAllLiveAlternativeAssets } from './server/liveAssets.ts';
 import { store } from './server/store.ts';
 import { fetchLiveDailyHistory, fetchLiveMarketOverview, TsetmcFetchError } from './server/tsetmc.ts';
 
@@ -983,6 +984,147 @@ async function startServer() {
     res.json(envelope({ meta, observations: rows }));
   });
 
+  // Live alternative asset price charts (USD, 18K Gold, Emami Coin, Ayar Gold ETF, BTC in Toman & USD)
+  app.get('/api/economy/asset-charts', (req, res) => {
+    const qSchema = z.object({
+      range: z.enum(['1w', '1m', '3m', '6m', '1y', 'all']).optional().default('6m'),
+    });
+    const parsed = qSchema.safeParse(req.query);
+    if (!parsed.success) {
+      sendError(res, 400, 'INVALID_QUERY', 'بازه زمانی نامعتبر است.');
+      return;
+    }
+    const daysMap = { '1w': 7, '1m': 30, '3m': 90, '6m': 180, '1y': 365, all: 9999 };
+    const limitDays = daysMap[parsed.data.range];
+
+    const latestBySeries = (seriesId: string) => {
+      const m = new Map<string, number>();
+      const rows = store.observations
+        .filter((o) => o.series_id === seriesId && Number.isFinite(o.value) && o.value > 0)
+        .sort((a, b) => {
+          if (a.observed_date !== b.observed_date) return a.observed_date.localeCompare(b.observed_date);
+          return a.published_at.localeCompare(b.published_at);
+        });
+      for (const r of rows) m.set(r.observed_date, r.value);
+      return [...m.entries()].map(([date, value]) => ({ date, value }));
+    };
+
+    const cutoffFor = (pts: { date: string; value: number }[]) => {
+      if (parsed.data.range === 'all' || pts.length === 0) return pts;
+      const lastDate = new Date(`${pts[pts.length - 1].date}T12:00:00Z`);
+      lastDate.setUTCDate(lastDate.getUTCDate() - limitDays);
+      const cut = lastDate.toISOString().slice(0, 10);
+      return pts.filter((p) => p.date >= cut);
+    };
+
+    const buildCard = (
+      id: string,
+      titleFa: string,
+      unitFa: string,
+      rawPts: { date: string; value: number }[],
+      divideBy10: boolean,
+    ) => {
+      const meta = store.seriesMeta.find((s) => s.id === id);
+      const converted = rawPts.map((p) => ({
+        date: p.date,
+        value: divideBy10 ? Number((p.value / 10).toFixed(1)) : Number(p.value.toFixed(2)),
+      }));
+      const sliced = cutoffFor(converted);
+      const first = sliced[0];
+      const last = sliced[sliced.length - 1];
+      const changePct =
+        first && last && first.value > 0
+          ? Number((((last.value - first.value) / first.value) * 100).toFixed(2))
+          : null;
+      return {
+        id,
+        title_fa: titleFa,
+        unit_fa: unitFa,
+        source: meta?.source ?? '—',
+        is_live: Boolean(meta?.source?.includes('(live)')),
+        latest_date: last?.date ?? null,
+        latest_value: last?.value ?? null,
+        change_pct: changePct,
+        points: sliced,
+      };
+    };
+
+    const usdPts = latestBySeries('usd_open');
+    const g18Pts = latestBySeries('gold_18k_gram');
+    const coinPts = latestBySeries('gold_coin_emami');
+    const ayarPts = latestBySeries('gold_ayar');
+    const btcUsdPts = latestBySeries('btc_usd');
+
+    // Compute BTC in Toman using nearest prior/equal usd_open rate
+    const btcTomanPts: { date: string; value: number }[] = [];
+    for (const bp of btcUsdPts) {
+      let fx: number | null = null;
+      for (const up of usdPts) {
+        if (up.date <= bp.date) fx = up.value;
+        else break;
+      }
+      if (fx !== null) {
+        btcTomanPts.push({ date: bp.date, value: Math.round((bp.value * fx) / 10) });
+      }
+    }
+
+    const btcMeta = store.seriesMeta.find((s) => s.id === 'btc_usd');
+    const usdMeta = store.seriesMeta.find((s) => s.id === 'usd_open');
+    const btcTomanSliced = cutoffFor(btcTomanPts);
+    const btcFirst = btcTomanSliced[0];
+    const btcLast = btcTomanSliced[btcTomanSliced.length - 1];
+    const btcUsdSliced = cutoffFor(btcUsdPts);
+    const btcUsdLast = btcUsdSliced[btcUsdSliced.length - 1];
+
+    res.json(
+      envelope({
+        range: parsed.data.range,
+        assets: [
+          buildCard('usd_open', 'دلار آزاد آمریکا', 'تومان', usdPts, true),
+          buildCard('gold_18k_gram', 'طلای ۱۸ عیار (هر گرم)', 'تومان', g18Pts, true),
+          buildCard('gold_coin_emami', 'سکه امامی', 'تومان', coinPts, true),
+          buildCard('gold_ayar', 'صندوق طلای عیار', 'تومان', ayarPts, true),
+          {
+            id: 'btc_toman',
+            title_fa: 'بیت‌کوین (BTC)',
+            unit_fa: 'تومان',
+            source: `${btcMeta?.source ?? '—'} × ${usdMeta?.source ?? 'usd_open'}`,
+            is_live: Boolean(btcMeta?.source?.includes('(live)')),
+            latest_date: btcLast?.date ?? null,
+            latest_value: btcLast?.value ?? null,
+            latest_usd_value: btcUsdLast?.value ?? null,
+            change_pct:
+              btcFirst && btcLast && btcFirst.value > 0
+                ? Number((((btcLast.value - btcFirst.value) / btcFirst.value) * 100).toFixed(2))
+                : null,
+            points: btcTomanSliced,
+            usd_points: btcUsdSliced,
+          },
+        ],
+      }),
+    );
+  });
+
+  // Live sync for USD, 18K Gold, Emami Coin (TGJU) and BTC/USD (Coinbase/CoinGecko/Kraken)
+  app.post('/api/economy/sync', requireBoursinoHeader, async (_req, res) => {
+    const batch = await fetchAllLiveAlternativeAssets();
+    for (const item of batch.items) {
+      store.replaceSeriesObservations(item.seriesId, item.observations, item.source);
+    }
+    res.json(
+      envelope({
+        synced_at: batch.synced_at,
+        ok_count: batch.ok_count,
+        failed_count: batch.failed_count,
+        summary: batch.summary,
+        message_fa:
+          batch.ok_count > 0
+            ? `${batch.ok_count} سری زنده (دلار، طلا، سکه و بیت‌کوین) با موفقیت به‌روزرسانی شدند.`
+            : 'دریافت داده زنده از منابع خارجی ناموفق بود؛ داده‌های قبلی حفظ شدند.',
+      }),
+    );
+  });
+
   // CSV Import for CPI and other published series (ECO-FR-11, ECO-NF-03)
   app.post('/api/economy/import', requireBoursinoHeader, (req, res) => {
     const bodySchema = z.object({
@@ -1128,24 +1270,46 @@ async function startServer() {
     } catch (err) {
       const code = err instanceof TsetmcFetchError ? err.code : 'SOURCE_UNREACHABLE';
       const rawMsg = err instanceof Error ? err.message : 'خطای نامشخص شبکه';
+
+      // Even when TSETMC is blocked outside Iran, still refresh USD, Gold, Coin & BTC live!
+      let altOkCount = 0;
+      try {
+        const batch = await fetchAllLiveAlternativeAssets();
+        for (const item of batch.items) {
+          store.replaceSeriesObservations(item.seriesId, item.observations, item.source);
+        }
+        altOkCount = batch.ok_count;
+      } catch {
+        // non-fatal
+      }
+
+      const altMsg =
+        altOkCount > 0
+          ? ` در همین حال، ${altOkCount} سری زنده (دلار، طلای ۱۸ عیار، سکه امامی و بیت‌کوین) با موفقیت به‌روزرسانی شدند.`
+          : '';
+
       const run: SyncRunState = {
         id: runId,
         started_at: startedAt,
         finished_at: new Date().toISOString(),
         status: 'failed',
-        ok_count: 0,
+        ok_count: altOkCount,
         failed_count: store.instruments.length,
         quarantined_count: store.quarantine.length,
-        source_reachable: false,
+        source_reachable: altOkCount > 0,
         error_code: code,
         error_fa:
           `اتصال سرور به cdn.tsetmc.com ناموفق بود (${rawMsg}). ` +
           'حتی اگر مرورگر شما با اینترنت ایران متصل باشد، سرور پیش‌نمایش ابری خارج از ایران قرار دارد. ' +
-          'برای دریافت مستقیم با IP ایران، پروژه را روی سیستم خودتان با npm run dev اجرا کنید. داده‌های قبلی بدون تغییر حفظ شدند.',
-        note_fa: 'دادهٔ جعلی تولید نشد و رکورد تکراری اضافه نگردید.',
+          'برای دریافت مستقیم بورس با IP ایران، پروژه را روی سیستم خودتان با npm run dev اجرا کنید.' +
+          altMsg,
+        note_fa:
+          altOkCount > 0
+            ? 'قیمت‌های دلار، طلا، سکه و بیت‌کوین از منابع زنده دریافت شدند.'
+            : 'دادهٔ جعلی تولید نشد و رکورد تکراری اضافه نگردید.',
       };
       store.addSyncRun(run);
-      res.status(202).json(envelope(run, { freshness: 'stale' }));
+      res.status(202).json(envelope(run, { freshness: altOkCount > 0 ? 'end_of_day' : 'stale' }));
     }
   });
 
@@ -1358,6 +1522,24 @@ async function startServer() {
         config_hash: getConfigHash(SCORING_CONFIG),
       }),
     );
+
+    // Non-blocking startup sync for live USD, 18K Gold, Emami Coin (TGJU) & BTC/USD (Coinbase/CoinGecko)
+    fetchAllLiveAlternativeAssets()
+      .then((batch) => {
+        for (const item of batch.items) {
+          store.replaceSeriesObservations(item.seriesId, item.observations, item.source);
+        }
+        console.log(
+          JSON.stringify({
+            event: 'boursino_live_assets_synced',
+            ok_count: batch.ok_count,
+            failed_count: batch.failed_count,
+          }),
+        );
+      })
+      .catch(() => {
+        // Non-fatal: keep stored/fixture series
+      });
   });
 }
 

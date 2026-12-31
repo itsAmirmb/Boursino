@@ -8,12 +8,14 @@ import {
   toPersianDigits,
 } from '../lib/format.ts';
 import { ChangeDisplay } from './States.tsx';
-import { AlertTriangle, ChevronDown, ChevronUp, Info, Lightbulb } from 'lucide-react';
+import { api } from '../api/client.ts';
+import { AlertTriangle, ChevronDown, ChevronUp, Info, Lightbulb, RefreshCw } from 'lucide-react';
 
 interface AlternativeComparisonSectionProps {
   result: BacktestRunResult;
   isDark: boolean;
   onNavigate: (path: string) => void;
+  onAssetsRefreshed?: () => void;
 }
 
 const ASSET_COLORS: Record<string, { light: string; dark: string }> = {
@@ -173,8 +175,25 @@ export function AlternativeComparisonSection({
   result,
   isDark,
   onNavigate,
+  onAssetsRefreshed,
 }: AlternativeComparisonSectionProps) {
   const [showProvenance, setShowProvenance] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [syncMsg, setSyncMsg] = useState<string | null>(null);
+
+  const handleSyncAndRefresh = async () => {
+    setSyncing(true);
+    setSyncMsg(null);
+    try {
+      const res = await api.syncEconomyAssets();
+      setSyncMsg(res.data.message_fa);
+      onAssetsRefreshed?.();
+    } catch (e) {
+      setSyncMsg(e instanceof Error ? e.message : 'خطا در به‌روزرسانی زنده دارایی‌ها');
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const alternatives = result.alternative_benchmarks ?? [];
   const available = alternatives.filter((a) => a.status === 'available');
@@ -227,14 +246,31 @@ export function AlternativeComparisonSection({
             {formatJalaliShort(result.actual_evaluation_date)} چقدر بود؟
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => onNavigate('/economy')}
-          className="text-xs text-[var(--accent)] hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          درون‌ریزی CSV دارایی‌های مفقود در صفحه اقتصاد
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={syncing}
+            onClick={handleSyncAndRefresh}
+            className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60 cursor-pointer whitespace-nowrap"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+            {syncing ? 'در حال دریافت...' : 'به‌روزرسانی زنده دلار، طلا و BTC'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('/economy')}
+            className="text-xs text-[var(--accent)] hover:underline whitespace-nowrap cursor-pointer"
+          >
+            نمودار کامل دلار، طلا و بیت‌کوین
+          </button>
+        </div>
       </div>
+
+      {syncMsg && (
+        <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)]">
+          {syncMsg}
+        </div>
+      )}
 
       {/* Comparison Table */}
       <div className="overflow-x-auto border border-[var(--border-hairline)] rounded-md">
